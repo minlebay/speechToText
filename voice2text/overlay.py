@@ -136,6 +136,36 @@ def set_on_all_desktops(win_id: int):
         log.debug("Не удалось закрепить оверлей на всех рабочих столах: %s", e)
 
 
+def set_empty_window_class(win_id: int):
+    """Оставляет WM_CLASS пустым (instance — voice2text, class — "").
+
+    Better Blur DX (BBDX) с настройкой «размывать все окна» игнорирует
+    _KDE_NET_WM_BLUR_BEHIND_REGION у обычных окон: он принудительно размывает
+    весь прямоугольник окна. Из-за этого вокруг капсулы и текста появлялся
+    тёмный прямоугольный ореол — именно его видно как «рамку».
+
+    Для окон с пустым resourceClass BBDX считает окно поверхностью Plasma и
+    уважает запрошенный регион блюра (см. isPlasmaSurface в BBDX). Настоящий
+    KWin-блюр регион тоже понимает, так что пустой класс ничего не ломает.
+    """
+    display = _get_xlib_display()
+    if display is None:
+        return
+    try:
+        window = display.create_resource_object("window", win_id)
+        atom = display.intern_atom("WM_CLASS")
+        prop = window.get_full_property(atom, Xatom.STRING)
+        instance = b"voice2text"
+        if prop is not None and prop.value:
+            instance = bytes(prop.value).split(b"\0", 1)[0] or instance
+        # Две строки через NUL: instance и пустой class.
+        window.change_property(atom, Xatom.STRING, 8, instance + b"\0\0")
+        # sync: KWin должен прочитать класс раньше, чем окно будет показано.
+        display.sync()
+    except Exception as e:
+        log.debug("Не удалось очистить класс окна оверлея: %s", e)
+
+
 def _kwin_overlay_script_path():
     config_dir = os.path.join(os.path.expanduser("~"), ".config", "voice2text")
     os.makedirs(config_dir, mode=0o700, exist_ok=True)
@@ -187,11 +217,14 @@ def _install_kwin_overlay_script(pid):
         return None
 
 
-def set_kwin_blur_region(win_id: int, rects):
+def set_kwin_blur_region(win_id: int, rects, sync=False):
     """Просит компоузитор (KWin на Plasma) реально размывать рабочий стол
     под окном в наборе прямоугольников rects=[(x, y, w, h), ...] в локальных
     координатах окна. rects=None снимает блюр. Это нативный эффект KDE, а не
-    подделка — на других окружениях (не Plasma/KWin) просто не действует."""
+    подделка — на других окружениях (не Plasma/KWin) просто не действует.
+
+    sync=True — дождаться, пока X-сервер применит свойство: нужно перед
+    первым показом окна, чтобы KWin не успел отрисовать его без формы."""
     display = _get_xlib_display()
     if display is None:
         return
@@ -199,13 +232,18 @@ def set_kwin_blur_region(win_id: int, rects):
         window = display.create_resource_object("window", win_id)
         atom = display.intern_atom("_KDE_NET_WM_BLUR_BEHIND_REGION")
         if not rects:
-            window.change_property(atom, Xatom.CARDINAL, 32, [])
+            # Именно delete_property, а не пустой список: в KWin 6.6+
+            # свойство нулевой длины означает «размывать всё окно целиком».
+            window.delete_property(atom)
         else:
             values = []
             for x, y, w, h in rects:
                 values.extend([int(x), int(y), int(w), int(h)])
             window.change_property(atom, Xatom.CARDINAL, 32, values)
-        display.flush()
+        if sync:
+            display.sync()
+        else:
+            display.flush()
     except Exception as e:
         log.debug("Не удалось обновить регион блюра KWin: %s", e)
 
@@ -805,6 +843,7 @@ class OverlayWindow(QWidget):
         self._position = "center"
         self._theme = "dark"
         self._shape = "circle"
+        self._window_class_cleared = False
         self._apply_label_style()
         self._arrange()
         self._kwin_script = _install_kwin_overlay_script(os.getpid())
@@ -953,7 +992,7 @@ class OverlayWindow(QWidget):
         self._screen = target_screen()
         self._recenter_and_show()
 
-    def _update_blur_region(self):
+    def _update_blur_region(self, sync=False):
         if self._shape != "capsule_glass":
             return
         win_id = int(self.winId())
@@ -961,10 +1000,10 @@ class OverlayWindow(QWidget):
         x = self._capsule_glass.x() + margin
         y = self._capsule_glass.y() + margin
         rects = _stadium_region_rects(x, y, self._capsule_glass.WIDTH, self._capsule_glass.HEIGHT)
-        if self.text_label.isVisible():
+        if not self.text_label.isHidden():
             g = self.text_label.geometry()
             rects += _rounded_region_rects(g.x(), g.y(), g.width(), g.height(), self.LABEL_RADIUS)
-        set_kwin_blur_region(win_id, rects)
+        set_kwin_blur_region(win_id, rects, sync=sync)
 
     def _clear_blur_region(self):
         if not self.testAttribute(Qt.WA_WState_Created):
@@ -1040,16 +1079,26 @@ class OverlayWindow(QWidget):
 
     def _recenter_and_show(self):
         self.adjustSize()
+        if self.layout() is not None:
+            self.layout().activate()
         pos = self._compute_position()
         if pos is not None:
             self.move(*pos)
         win_id = int(self.winId())
+        # Окно оверлея — особый случай: BBDX с «размывать все окна» иначе
+        # размывает весь его прямоугольник и рисует вокруг капсулы и текста
+        # тёмную рамку. Пустой class заставляет BBDX уважать регион блюра.
+        if not self._window_class_cleared:
+            set_empty_window_class(win_id)
+            self._window_class_cleared = True
         if not self.isVisible():
             set_skip_taskbar(win_id)
             set_on_all_desktops(win_id)
+        # Регион блюра — в локальных координатах окна, поэтому обновляем его
+        # до show(): BBDX должен увидеть форму с первого кадра, иначе на миг
+        # успевает показаться прямоугольный ореол.
+        self._update_blur_region(sync=True)
         self.show()
         self.raise_()
-        # Регион блюра — в локальных координатах окна, поэтому обновляем его
-        # каждый раз, когда меняется размер/раскладка (например, показался
-        # или изменился текст живой транскрипции над капсулой).
+        # Повторно — если Qt пересчитал геометрию уже после первого показа.
         self._update_blur_region()
