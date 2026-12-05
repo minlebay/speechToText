@@ -22,6 +22,9 @@ except ImportError:  # pragma: no cover - PyQt5 без QtDBus
 
 # Имена записей в хранилище. Используются везде вместо имён переменных окружения.
 GEMINI_API_KEY = "gemini_api_key"
+OPENAI_API_KEY = "openai_api_key"
+ANTHROPIC_API_KEY = "anthropic_api_key"
+DEEPSEEK_API_KEY = "deepseek_api_key"
 DEEPGRAM_API_KEY = "deepgram_api_key"
 GOOGLE_SERVICE_ACCOUNT = "google_service_account"
 

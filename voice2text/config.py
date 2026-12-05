@@ -2,6 +2,7 @@ import json
 import logging
 import os
 
+from voice2text.codegen import CODE_PROVIDERS, default_model
 from voice2text.secrets import (
     DEEPGRAM_API_KEY,
     GEMINI_API_KEY,
@@ -18,6 +19,8 @@ LOG_FILE = os.path.join(CONFIG_DIR, "voice2text.log")
 DEFAULTS = {
     "hotkey": "<ctrl>+<shift>+h",
     "code_hotkey": "<ctrl>+<alt>+c",
+    "code_provider": "gemini",
+    "code_model": "gemini-3.8-flash",
     "output_mode": "paste",
     "language": "ru",
     "backend": "whisper",
@@ -68,8 +71,22 @@ def load_config():
                 cfg["deepgram_language_mode"] = "ru"
             elif cfg.get("deepgram_language_mode") == "single":
                 cfg["deepgram_language_mode"] = "auto"
+            # До появления отдельной модели для режима кода использовалась
+            # модель Gemini из настроек распознавания — сохраняем её выбор.
+            if "code_model" not in cfg:
+                provider = cfg.get("code_provider", "gemini")
+                cfg["code_model"] = (
+                    cfg.get("gemini_model")
+                    if provider == "gemini" and cfg.get("gemini_model")
+                    else default_model(provider)
+                )
             for key, value in DEFAULTS.items():
                 cfg.setdefault(key, value)
+            if cfg.get("code_provider") not in CODE_PROVIDERS:
+                cfg["code_provider"] = DEFAULTS["code_provider"]
+                cfg["code_model"] = default_model(cfg["code_provider"])
+            elif not str(cfg.get("code_model") or "").strip():
+                cfg["code_model"] = default_model(cfg["code_provider"])
             log.info("Конфиг загружен: %s", CONFIG_FILE)
             return cfg
         except (json.JSONDecodeError, OSError) as e:

@@ -2,6 +2,7 @@ import io
 import logging
 
 from voice2text.deepgram_stream import language_hints
+from voice2text.recorder import SAMPLE_RATE
 
 log = logging.getLogger(__name__)
 
@@ -46,7 +47,8 @@ def transcribe_whisper(audio_wav, language="ru", model_name="base"):
             audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
 
         model = _get_whisper_model(model_name)
-        segments, info = model.transcribe(audio, language=language, beam_size=5)
+        whisper_language = None if language in (None, "", "auto") else language
+        segments, info = model.transcribe(audio, language=whisper_language, beam_size=5)
         result = " ".join(seg.text.strip() for seg in segments).strip()
 
         log.info("Транскрипция получена: %d символов", len(result))
@@ -67,12 +69,23 @@ def transcribe_gemini(audio_wav, api_key, language="ru", model="gemini-3.8-flash
         )
         client = genai.Client(api_key=api_key)
 
-        if sanitize_fillers:
-            prompt = (
-                f"Transcribe this audio. "
+        if language in (None, "", "auto"):
+            language_clause = (
+                "The audio may contain one or more languages (for example, Russian "
+                "with English technical terms). Preserve each word in its original "
+                "language. "
+            )
+        else:
+            language_clause = (
                 f"The primary language is {language}, but the speaker may mix in "
                 f"other languages (e.g. English technical terms). "
                 f"Preserve each word in its original language. "
+            )
+
+        if sanitize_fillers:
+            prompt = (
+                f"Transcribe this audio. "
+                f"{language_clause}"
                 f"Aggressively clean the transcript of verbal disfluencies in whatever "
                 f"language is spoken: remove ALL filler words and hesitation sounds, no "
                 f"matter where they occur in the sentence. In Russian this includes 'э', "
@@ -94,9 +107,7 @@ def transcribe_gemini(audio_wav, api_key, language="ru", model="gemini-3.8-flash
         else:
             prompt = (
                 f"Transcribe this audio exactly as spoken. "
-                f"The primary language is {language}, but the speaker may mix in "
-                f"other languages (e.g. English technical terms). "
-                f"Preserve each word in its original language. "
+                f"{language_clause}"
                 f"Output only the transcription text, nothing else."
             )
 
@@ -126,71 +137,6 @@ def transcribe_gemini(audio_wav, api_key, language="ru", model="gemini-3.8-flash
         raise RuntimeError(f"Ошибка транскрипции: {e}") from e
 
 
-def transcribe_gemini_code(audio_wav, api_key, model="gemini-3.8-flash", context_code=""):
-    try:
-        from google import genai
-        from google.genai import types
-
-        log.info(
-            "Gemini code-mode транскрипция (%d байт, модель=%s, контекст=%d символов)",
-            len(audio_wav), model, len(context_code),
-        )
-        client = genai.Client(api_key=api_key)
-
-        context_block = ""
-        if context_code.strip():
-            context_block = (
-                "The user currently has the following text/code selected in their "
-                "editor — it is the context the spoken instruction refers to (e.g. "
-                "a variable or collection name, or a code snippet to refactor). "
-                "Reuse its exact names, types and style where relevant; incorporate "
-                "it into the generated code as implied by the instruction, but do not "
-                "repeat it verbatim unless the instruction asks for that.\n"
-                f"Selected context:\n{context_code.strip()}\n\n"
-            )
-
-        prompt = (
-            f"{context_block}"
-            "The audio is a spoken coding instruction in English, for example "
-            "'write in Go a loop over a variable named x' or "
-            "'in SQL, select username joined with the department table'. "
-            "Identify the target programming language or SQL dialect from the "
-            "instruction. If none is stated explicitly, infer the most fitting "
-            "one from context (e.g. SQL for database queries). "
-            "Generate only the code that implements what was asked, in that "
-            "language. Output raw code only — no markdown code fences, no "
-            "explanations, no comments about which language was used."
-        )
-
-        audio_part = types.Part.from_bytes(data=audio_wav, mime_type="audio/wav")
-
-        gen_config = None
-        if "2.5" in model or "3.5" in model:
-            gen_config = types.GenerateContentConfig(
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
-            )
-
-        response = client.models.generate_content(
-            model=model,
-            contents=[prompt, audio_part],
-            config=gen_config,
-        )
-
-        result = response.text.strip().strip("`\n")
-        lines = result.split("\n")
-        if lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        result = "\n".join(lines).strip()
-
-        log.info("Код сгенерирован: %d символов", len(result))
-        return result
-    except Exception as e:
-        log.error("Ошибка Gemini code-mode транскрипции: %s", e)
-        raise RuntimeError(f"Ошибка генерации кода: {e}") from e
-
-
 def transcribe_google_stt(audio_wav, language="ru", credentials_info=None):
     try:
         from google.cloud import speech
@@ -206,14 +152,21 @@ def transcribe_google_stt(audio_wav, language="ru", credentials_info=None):
             client = speech.SpeechClient()
 
         lang_map = {"ru": "ru-RU", "en": "en-US", "de": "de-DE", "fr": "fr-FR", "es": "es-ES"}
-        lang_code = lang_map.get(language, language if "-" in language else f"{language}-{language.upper()}")
+        if language in (None, "", "auto"):
+            lang_code = "en-US"
+            alternatives = ["ru-RU"]
+        else:
+            lang_code = lang_map.get(
+                language, language if "-" in language else f"{language}-{language.upper()}"
+            )
+            alternatives = ["en-US"] if lang_code != "en-US" else []
 
         audio = speech.RecognitionAudio(content=audio_wav)
         config = speech.RecognitionConfig(
             encoding=speech.RecognitionConfig.AudioEncoding.LINEAR16,
-            sample_rate_hertz=44100,
+            sample_rate_hertz=SAMPLE_RATE,
             language_code=lang_code,
-            alternative_language_codes=["en-US"] if lang_code != "en-US" else [],
+            alternative_language_codes=alternatives,
         )
 
         response = client.recognize(config=config, audio=audio)

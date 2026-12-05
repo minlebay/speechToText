@@ -32,6 +32,15 @@ from PyQt5.QtWidgets import (
 )
 
 from voice2text import __version__
+from voice2text.codegen import (
+    CODE_PROVIDERS,
+    PROVIDER_KEY_SECRETS,
+    PROVIDER_LABELS,
+    PROVIDER_MODELS,
+    default_model,
+    generate_code_from_audio,
+    generate_code_from_text,
+)
 from voice2text.config import (
     get_api_key,
     get_deepgram_api_key,
@@ -45,10 +54,14 @@ from voice2text.hotkeys import KGlobalAccelHotkeys, hotkey_to_qt
 from voice2text.icons import make_tray_icon
 from voice2text.overlay import OverlayWindow, compute_level
 from voice2text.secrets import (
+    ANTHROPIC_API_KEY,
     DEEPGRAM_API_KEY,
+    DEEPSEEK_API_KEY,
     GEMINI_API_KEY,
     GOOGLE_SERVICE_ACCOUNT,
+    OPENAI_API_KEY,
     delete_secret,
+    get_secret,
     has_secret,
     set_secret,
 )
@@ -92,7 +105,7 @@ def _list_pulse_sources():
         pass
     return []
 from voice2text.deepgram_stream import DeepgramStream, is_flux
-from voice2text.transcriber import transcribe, transcribe_gemini_code, unload_whisper_model
+from voice2text.transcriber import transcribe, unload_whisper_model
 
 
 def _is_source_muted(source_name=None):
@@ -174,6 +187,11 @@ def _backend_api_key(backend):
     if backend == "deepgram":
         return get_deepgram_api_key()
     return ""
+
+
+def _code_api_key(provider):
+    name = PROVIDER_KEY_SECRETS.get(provider)
+    return get_secret(name) if name else ""
 
 
 class SignalBridge(QObject):
@@ -372,6 +390,49 @@ class SettingsDialog(QDialog):
         self.backend_combo.currentTextChanged.connect(self._update_backend_fields)
         self._update_backend_fields(self.backend_combo.currentText())
 
+        # --- Режим кода ---
+        code_group = QGroupBox("Режим кода")
+        code_form = QFormLayout(code_group)
+
+        self.code_provider_combo = QComboBox()
+        for provider in CODE_PROVIDERS:
+            self.code_provider_combo.addItem(PROVIDER_LABELS.get(provider, provider), provider)
+        current_provider = config.get("code_provider", "gemini")
+        provider_idx = self.code_provider_combo.findData(current_provider)
+        self.code_provider_combo.setCurrentIndex(provider_idx if provider_idx >= 0 else 0)
+        self.code_provider_combo.setToolTip(
+            "Gemini обрабатывает аудио напрямую, остальные провайдеры получают "
+            "уже распознанный текст инструкции."
+        )
+        code_form.addRow("AI-провайдер:", self.code_provider_combo)
+
+        self.code_model_combo = QComboBox()
+        self.code_model_combo.setEditable(True)
+        self.code_model_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.code_model_combo.setToolTip(
+            "Список подсказывает популярные модели; можно ввести любое имя вручную."
+        )
+        code_form.addRow("Модель:", self.code_model_combo)
+
+        self.code_key_status = QLabel()
+        code_form.addRow("API-ключ:", self.code_key_status)
+
+        code_hint = QLabel(
+            "Gemini получает аудио напрямую. Для OpenAI, Anthropic и DeepSeek "
+            "инструкция сначала распознаётся текущим движком, затем текст уходит "
+            "выбранной модели."
+        )
+        code_hint.setWordWrap(True)
+        code_form.addRow(code_hint)
+
+        self._code_models = {current_provider: config.get("code_model", "")}
+        self._current_code_provider = current_provider
+        self._populate_code_models(current_provider, config.get("code_model", ""))
+        self._update_code_key_status(current_provider)
+        self.code_provider_combo.currentIndexChanged.connect(self._on_code_provider_changed)
+
+        main_page.addWidget(code_group)
+
         # --- Оверлей ---
         overlay_group = QGroupBox("Оверлей")
         overlay_form = QFormLayout(overlay_group)
@@ -495,9 +556,19 @@ class SettingsDialog(QDialog):
         layout.addWidget(note)
 
         self._secret_statuses = {}
+        self._secret_edits = {}
         form = QFormLayout()
         form.addRow(*self._secret_row(
             GEMINI_API_KEY, "Gemini API ключ:", "Вставьте новый ключ, чтобы сохранить",
+        ))
+        form.addRow(*self._secret_row(
+            OPENAI_API_KEY, "OpenAI API ключ:", "Вставьте новый ключ, чтобы сохранить",
+        ))
+        form.addRow(*self._secret_row(
+            ANTHROPIC_API_KEY, "Anthropic API ключ:", "Вставьте новый ключ, чтобы сохранить",
+        ))
+        form.addRow(*self._secret_row(
+            DEEPSEEK_API_KEY, "DeepSeek API ключ:", "Вставьте новый ключ, чтобы сохранить",
         ))
         form.addRow(*self._secret_row(
             DEEPGRAM_API_KEY, "Deepgram API ключ:", "Вставьте новый ключ, чтобы сохранить",
@@ -537,13 +608,7 @@ class SettingsDialog(QDialog):
         vertical.addWidget(status)
         self._refresh_secret_status(name, status)
         self._secret_statuses[name] = status
-
-        if name == GEMINI_API_KEY:
-            self.gemini_key_edit = edit
-        elif name == DEEPGRAM_API_KEY:
-            self.deepgram_key_edit = edit
-        else:
-            self.google_json_edit = edit
+        self._secret_edits[name] = edit
         return label, row
 
     def _refresh_secret_status(self, name, status):
@@ -575,17 +640,17 @@ class SettingsDialog(QDialog):
         status.setText("Не задан")
 
     def _save_secrets(self):
-        for name, edit in (
-            (GEMINI_API_KEY, self.gemini_key_edit),
-            (DEEPGRAM_API_KEY, self.deepgram_key_edit),
-        ):
+        for name, edit in self._secret_edits.items():
+            if name == GOOGLE_SERVICE_ACCOUNT:
+                continue
             value = edit.text().strip()
             if value:
                 set_secret(name, value)
                 edit.clear()
                 self._secret_statuses[name].setText("Сохранён")
 
-        path = self.google_json_edit.text().strip()
+        google_edit = self._secret_edits[GOOGLE_SERVICE_ACCOUNT]
+        path = google_edit.text().strip()
         if path:
             with open(os.path.expanduser(path), "r", encoding="utf-8") as f:
                 raw = f.read()
@@ -594,7 +659,7 @@ class SettingsDialog(QDialog):
             except json.JSONDecodeError as e:
                 raise ValueError(f"файл не похож на JSON сервисного аккаунта: {e}") from e
             set_secret(GOOGLE_SERVICE_ACCOUNT, raw)
-            self.google_json_edit.clear()
+            google_edit.clear()
             self._secret_statuses[GOOGLE_SERVICE_ACCOUNT].setText("Сохранён")
 
     def accept(self):
@@ -639,10 +704,41 @@ class SettingsDialog(QDialog):
     def _update_realtime_availability(self, overlay_enabled):
         self.realtime_checkbox.setEnabled(overlay_enabled)
 
+    def _populate_code_models(self, provider, model):
+        self.code_model_combo.blockSignals(True)
+        self.code_model_combo.clear()
+        self.code_model_combo.addItems(PROVIDER_MODELS.get(provider, []))
+        self.code_model_combo.setCurrentText(model or default_model(provider))
+        self.code_model_combo.blockSignals(False)
+
+    def _on_code_provider_changed(self):
+        provider = self.code_provider_combo.currentData() or "gemini"
+        previous = self._current_code_provider
+        if previous:
+            self._code_models[previous] = self.code_model_combo.currentText().strip()
+        model = self._code_models.get(provider) or default_model(provider)
+        self._populate_code_models(provider, model)
+        self._current_code_provider = provider
+        self._update_code_key_status(provider)
+
+    def _update_code_key_status(self, provider):
+        name = PROVIDER_KEY_SECRETS.get(provider)
+        if not name:
+            self.code_key_status.setText("—")
+            return
+        self.code_key_status.setText(
+            "Сохранён" if has_secret(name) else "Не задан — вкладка «API-ключи»"
+        )
+
     def get_config(self):
         return {
             "hotkey": self.hotkey_edit.text(),
             "code_hotkey": self.code_hotkey_edit.text(),
+            "code_provider": self.code_provider_combo.currentData() or "gemini",
+            "code_model": (
+                self.code_model_combo.currentText().strip()
+                or default_model(self.code_provider_combo.currentData() or "gemini")
+            ),
             "output_mode": self.output_combo.currentText(),
             "language": self.language_edit.text(),
             "backend": self.backend_combo.currentText(),
@@ -675,6 +771,7 @@ class App:
         self._mic_muted = False
         self._code_mode = False
         self._code_selection = ""
+        self._google_credentials = None
         self.device_monitor = DeviceMonitor(device=self.config.get("audio_device"))
         self.keys = KeySender()
         self._kglobalaccel = None
@@ -821,51 +918,56 @@ class App:
         elif action == "toggle_code_recording":
             self.signals.toggle_code_recording.emit()
 
+    def _code_provider(self):
+        provider = self.config.get("code_provider", "gemini")
+        if provider not in CODE_PROVIDERS:
+            log.warning("Неизвестный AI-провайдер режима кода %s, использую Gemini", provider)
+            return "gemini"
+        return provider
+
+    def _backend_problem(self, backend):
+        if backend == "gemini" and not get_api_key():
+            return "API-ключ Gemini не задан. Добавьте его в Настройки → API-ключи."
+        if backend == "deepgram" and not get_deepgram_api_key():
+            return "API-ключ Deepgram не задан. Добавьте его в Настройки → API-ключи."
+        if backend == "google_stt" and not get_google_service_account():
+            return (
+                "JSON сервисного аккаунта Google не задан. "
+                "Добавьте его в Настройки → API-ключи."
+            )
+        return None
+
+    def _show_warning(self, message):
+        self.tray.showMessage("Voice2Text", message, QSystemTrayIcon.Warning, 3000)
+
     def _on_toggle(self, code_mode=False):
         log.debug("Хоткей нажат, текущее состояние: %s, code_mode=%s", self.state, code_mode)
-        google_credentials = None
         if self.state == "idle":
+            backend = self.config.get("backend", "whisper")
+            provider = self._code_provider() if code_mode else None
+            self._google_credentials = None
+
             if code_mode:
-                if not get_api_key():
-                    self.tray.showMessage(
-                        "Voice2Text",
-                        "API-ключ Gemini не задан. Добавьте его в Настройки → API-ключи.",
-                        QSystemTrayIcon.Warning,
-                        3000,
+                if not _code_api_key(provider):
+                    self._show_warning(
+                        f"API-ключ {PROVIDER_LABELS.get(provider, provider)} не задан. "
+                        "Добавьте его в Настройки → API-ключи."
                     )
                     return
+                if provider != "gemini":
+                    problem = self._backend_problem(backend)
+                    if problem:
+                        self._show_warning(problem)
+                        return
             else:
-                backend = self.config.get("backend", "whisper")
-                if backend == "gemini":
-                    api_key = get_api_key()
-                    if not api_key:
-                        self.tray.showMessage(
-                            "Voice2Text",
-                            "API-ключ Gemini не задан. Добавьте его в Настройки → API-ключи.",
-                            QSystemTrayIcon.Warning,
-                            3000,
-                        )
-                        return
-                elif backend == "deepgram":
-                    if not get_deepgram_api_key():
-                        self.tray.showMessage(
-                            "Voice2Text",
-                            "API-ключ Deepgram не задан. Добавьте его в Настройки → API-ключи.",
-                            QSystemTrayIcon.Warning,
-                            3000,
-                        )
-                        return
-                elif backend == "google_stt":
-                    google_credentials = get_google_service_account()
-                    if not google_credentials:
-                        self.tray.showMessage(
-                            "Voice2Text",
-                            "JSON сервисного аккаунта Google не задан. "
-                            "Добавьте его в Настройки → API-ключи.",
-                            QSystemTrayIcon.Warning,
-                            3000,
-                        )
-                        return
+                problem = self._backend_problem(backend)
+                if problem:
+                    self._show_warning(problem)
+                    return
+
+            if backend == "google_stt" and (not code_mode or provider != "gemini"):
+                self._google_credentials = get_google_service_account()
+
             try:
                 self.recorder.start()
             except RuntimeError as e:
@@ -905,18 +1007,55 @@ class App:
                 self.overlay.show_transcribing()
 
             if self._code_mode:
-                api_key = get_api_key()
-                gemini_model = self.config.get("gemini_model", "gemini-3.8-flash")
-
+                provider = self._code_provider()
+                model = self.config.get("code_model") or default_model(provider)
+                api_key = _code_api_key(provider)
                 context_code = self._code_selection
+                log.info("Режим кода: провайдер=%s, модель=%s", provider, model)
 
-                def worker():
-                    try:
-                        text = transcribe_gemini_code(audio_data, api_key=api_key, model=gemini_model,
-                                                       context_code=context_code)
-                        self.signals.transcription_ready.emit(text)
-                    except Exception as e:
-                        self.signals.error.emit(str(e))
+                if provider == "gemini":
+                    def worker():
+                        try:
+                            text = generate_code_from_audio(
+                                audio_data, api_key=api_key, model=model,
+                                context_code=context_code,
+                            )
+                            self.signals.transcription_ready.emit(text)
+                        except Exception as e:
+                            self.signals.error.emit(str(e))
+                else:
+                    # Инструкция кода может быть на русском с английскими терминами,
+                    # поэтому для промежуточной транскрипции используем автоопределение.
+                    language = "auto"
+                    backend = self.config.get("backend", "whisper")
+                    stt_api_key = _backend_api_key(backend)
+                    whisper_model = self.config.get("whisper_model", "base")
+                    gemini_model = self.config.get("gemini_model", "gemini-3.8-flash")
+                    deepgram_model = self.config.get("deepgram_model", "flux-general-multi")
+                    deepgram_language_mode = "auto"
+                    google_credentials = self._google_credentials
+
+                    def worker():
+                        try:
+                            instruction = transcribe(
+                                audio_data, language=language, backend=backend,
+                                api_key=stt_api_key, whisper_model=whisper_model,
+                                gemini_model=gemini_model, sanitize_fillers=False,
+                                deepgram_model=deepgram_model,
+                                deepgram_language_mode=deepgram_language_mode,
+                                google_credentials=google_credentials,
+                            )
+                            log.info(
+                                "Инструкция режима кода распознана: %d символов",
+                                len(instruction),
+                            )
+                            text = generate_code_from_text(
+                                instruction, provider=provider, api_key=api_key,
+                                model=model, context_code=context_code,
+                            )
+                            self.signals.transcription_ready.emit(text)
+                        except Exception as e:
+                            self.signals.error.emit(str(e))
             else:
                 language = self.config["language"]
                 backend = self.config.get("backend", "whisper")
@@ -940,7 +1079,7 @@ class App:
                                           gemini_model=gemini_model, sanitize_fillers=sanitize_fillers,
                                           deepgram_model=deepgram_model,
                                           deepgram_language_mode=deepgram_language_mode,
-                                          google_credentials=google_credentials)
+                                          google_credentials=self._google_credentials)
                         self.signals.transcription_ready.emit(text)
                     except Exception as e:
                         self.signals.error.emit(str(e))
