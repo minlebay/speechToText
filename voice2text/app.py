@@ -202,6 +202,7 @@ _DEEPGRAM_LANGUAGE_MODES = {
 
 
 FINAL_TEXT_HOLD_MS = 800  # сколько показывать итоговый текст в оверлее после вставки
+UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000  # периодическая проверка обновлений
 
 
 def _backend_api_key(backend):
@@ -897,6 +898,10 @@ class App:
         if self.keys.error:
             self.tray.showMessage("Voice2Text", self.keys.error, QSystemTrayIcon.Warning, 5000)
         QTimer.singleShot(2000, lambda: self._start_update_check(silent=True))
+        self._update_check_timer = QTimer()
+        self._update_check_timer.setInterval(UPDATE_CHECK_INTERVAL_MS)
+        self._update_check_timer.timeout.connect(self._periodic_update_check)
+        self._update_check_timer.start()
 
     def _tray_icon(self, state):
         variant = self.config.get("tray_icon_mono_variant", "auto")
@@ -1311,6 +1316,12 @@ class App:
 
     def _check_updates_manually(self):
         self._start_update_check(silent=False)
+
+    def _periodic_update_check(self):
+        # Пока обновление уже найдено и ждёт установки, не дёргаем GitHub
+        # повторно — info-пункт в меню остаётся доступным для установки.
+        if self._update_state == "idle":
+            self._start_update_check(silent=True)
 
     def _start_update_check(self, silent=False):
         if self._update_state not in ("idle", "available"):
