@@ -52,10 +52,12 @@ sudo apt install xdotool xclip wl-clipboard portaudio19-dev python3-venv
 
 ## Установка
 
-Приложение устанавливается из `.deb`-пакета (см. каталог `deb/`):
+Приложение устанавливается из `.deb`-пакета: готовые пакеты публикуются в
+[GitHub Releases](https://github.com/minlebay/speechToText/releases), а собрать
+пакет из исходников можно командой `./scripts/build_deb.sh` (пакет появится в `dist/`).
 
 ```bash
-sudo apt install ./deb/voice2text_<версия>_amd64.deb
+sudo apt install ./voice2text_<версия>_amd64.deb
 ```
 
 Пакет автоматически:
@@ -65,6 +67,38 @@ sudo apt install ./deb/voice2text_<версия>_amd64.deb
 - Создаст команду `voice2text` в `/usr/local/bin/`
 - Создаст `.desktop` файл для меню приложений
 - Поставит udev-правило для `/dev/uinput`, без которого не работает вставка под Wayland
+
+При обновлении пакета виртуальное окружение сохраняется: зависимости
+переустанавливаются только если сменилась версия системного Python или
+изменился `requirements.txt`.
+
+## Обновление
+
+Приложение само проверяет GitHub Releases при запуске, а также по команде
+**Правый клик по значку в трее → Проверить обновление**.
+
+- Если доступна новая версия, в том же меню появляется пункт
+  **«Доступно обновление X.Y.Z — установить»**.
+- После нажатия `.deb` скачивается в `~/.cache/voice2text/updates/`;
+  прогресс скачивания отображается прямо в контекстном меню прогресс-баром
+  и процентами.
+- Установка идёт через `pkexec` / `apt-get`: система показывает штатное окно
+  ввода пароля. После успешной установки приложение само перезапускается.
+- При отмене ввода пароля или ошибке установки обновление можно повторить из
+  того же меню; текущая версия продолжает работать.
+- Скачанный пакет проверяется по `SHA256SUMS` из релиза и по имени/версии
+  пакета перед установкой.
+
+Чтобы выпустить новую версию, увеличьте `__version__` в
+`voice2text/__init__.py`, закоммитьте изменения и отправьте тег:
+
+```bash
+git tag v1.0.28
+git push origin v1.0.28
+```
+
+GitHub Actions (`.github/workflows/release.yml`) соберёт `.deb`, положит его
+и `SHA256SUMS` в GitHub Release для этого тега.
 
 ## Запуск
 
@@ -204,6 +238,7 @@ Secret Service через `secret-tool`; на KDE всё хранится в KWa
 | `/usr/local/bin/voice2text` | Скрипт запуска |
 | `~/.config/voice2text/config.json` | Настройки |
 | `~/.config/voice2text/voice2text.log` | Лог-файл |
+| `~/.cache/voice2text/updates/` | Скачанные пакеты обновлений |
 
 ## Удаление
 
@@ -235,9 +270,14 @@ voice2text/
   recorder.py       # Запись аудио через parecord (PulseAudio/PipeWire)
   transcriber.py    # Транскрипция (whisper/gemini/google_stt/deepgram)
   deepgram_stream.py # Потоковое распознавание Deepgram (WebSocket)
+  updater.py        # Проверка, скачивание и установка обновлений из GitHub Releases
   icons.py          # Иконки трея (idle/recording/transcribing)
   overlay.py        # Визуальный оверлей и индикатор уровня голоса
   assets/           # SVG-иконка приложения
-deb/                # Сборки .deb-пакета для установки
+packaging/          # Шаблоны .deb-пакета (control, postinst, prerm, launcher)
+scripts/build_deb.sh # Сборка .deb из исходников
+.github/workflows/release.yml # Публикация релизов по тегу v*
+tests/              # Тесты (python3 -m unittest discover -s tests)
+deb/                # Исторические сборки .deb-пакета
 requirements.txt    # Python-зависимости
 ```

@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check version matches tag
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          app_version="$(sed -n 's/^__version__[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' voice2text/__init__.py)"
+          if [ "$tag" != "$app_version" ]; then
+            echo "Тег v$app_version не совпадает с версией приложения v$tag" >&2
+            exit 1
+          fi
+
+      - name: Build .deb
+        run: ./scripts/build_deb.sh
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" \
+              "dist/voice2text_${version}_amd64.deb" dist/SHA256SUMS --clobber
+          else
+            gh release create "$tag" \
+              "dist/voice2text_${version}_amd64.deb" dist/SHA256SUMS \
+              --title "Voice2Text ${version}" \
+              --generate-notes
+          fi

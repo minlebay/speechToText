@@ -1,0 +1,18 @@
+#!/bin/bash
+# API-ключи хранятся в KDE Wallet и задаются в настройках приложения.
+# Переменные окружения и rc-файлы оболочки для этого больше не используются.
+
+VENV=/usr/share/voice2text/venv
+# venv привязан к версии системного Python: после её смены (например, при
+# обновлении Ubuntu) пакеты venv не видны и приложение падает на импорте.
+venv_python=$(sed -n 's/^version *= *\([0-9]*\.[0-9]*\).*/\1/p' "$VENV/pyvenv.cfg" 2>/dev/null)
+system_python=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+if [ "$venv_python" != "$system_python" ]; then
+    msg="Системный Python обновился ($venv_python → $system_python). Пересоберите окружение: sudo dpkg-reconfigure voice2text"
+    echo "$msg" >&2
+    command -v notify-send >/dev/null && notify-send -a Voice2Text -i voice2text "Voice2Text не запущен" "$msg"
+    exit 1
+fi
+
+cd /usr/share/voice2text
+exec "$VENV/bin/python" -m voice2text "$@"

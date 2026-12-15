@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Voice2Text
+Comment=Голосовой ввод текста
+Exec=/usr/local/bin/voice2text
+Icon=voice2text
+Type=Application
+Categories=Utility;Audio;
+StartupNotify=false

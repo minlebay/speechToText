@@ -1,0 +1,4 @@
+# Под Wayland Voice2Text вставляет текст через виртуальную клавиатуру uinput.
+# uaccess открывает /dev/uinput пользователю активной локальной сессии —
+# то же правило ставит steam-devices.
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

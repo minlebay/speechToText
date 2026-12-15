@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -22,6 +23,7 @@ from PyQt5.QtWidgets import (
     QLineEdit,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -29,6 +31,7 @@ from PyQt5.QtWidgets import (
     QTabWidget,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from voice2text import __version__
@@ -68,6 +71,26 @@ from voice2text.secrets import (
 
 log = logging.getLogger(__name__)
 from voice2text.recorder import SAMPLE_RATE, Recorder
+from voice2text.updater import (
+    check_for_update,
+    download_update,
+    install_update,
+    updates_cache_dir,
+)
+
+
+def _shorten(text, limit=180):
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _format_size(size):
+    size = max(0, int(size or 0))
+    if size < 1024:
+        return f"{size} Б"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.0f} КБ"
+    return f"{size / (1024 * 1024):.1f} МБ"
 
 
 def _list_pulse_sources():
@@ -200,6 +223,15 @@ class SignalBridge(QObject):
     transcription_ready = pyqtSignal(str)
     partial_transcription_ready = pyqtSignal(str)
     error = pyqtSignal(str)
+
+
+class UpdateBridge(QObject):
+    check_finished = pyqtSignal(object)
+    check_failed = pyqtSignal(str)
+    download_progress = pyqtSignal(int, int)
+    installing = pyqtSignal()
+    installed = pyqtSignal()
+    failed = pyqtSignal(str)
 
 
 class DeviceMonitor(QObject):
@@ -800,12 +832,52 @@ class App:
         self._live_timer.setInterval(2500)
         self._live_timer.timeout.connect(self._trigger_partial_transcription)
 
-        menu = QMenu()
-        settings_action = menu.addAction("Настройки")
+        self._update_state = "idle"
+        self._available_release = None
+        self._silent_update_check = False
+        self._update_info_generation = 0
+        self._update_bridge = UpdateBridge()
+        self._update_bridge.check_finished.connect(self._on_update_check_finished)
+        self._update_bridge.check_failed.connect(self._on_update_check_failed)
+        self._update_bridge.download_progress.connect(self._on_update_download_progress)
+        self._update_bridge.installing.connect(self._on_update_installing)
+        self._update_bridge.installed.connect(self._on_update_installed)
+        self._update_bridge.failed.connect(self._on_update_failed)
+
+        self.menu = QMenu()
+        self.update_check_action = self.menu.addAction("Проверить обновление")
+        self.update_check_action.triggered.connect(self._check_updates_manually)
+        self.update_info_action = self.menu.addAction("")
+        self.update_info_action.setVisible(False)
+        self.update_info_action.triggered.connect(self._on_update_info_triggered)
+
+        self._update_progress_action = QWidgetAction(self.menu)
+        progress_widget = QWidget()
+        progress_layout = QVBoxLayout(progress_widget)
+        progress_layout.setContentsMargins(10, 4, 10, 6)
+        progress_layout.setSpacing(3)
+        self._update_progress_label = QLabel("Скачивание обновления…")
+        self._update_progress_bar = QProgressBar()
+        self._update_progress_bar.setTextVisible(False)
+        self._update_progress_bar.setFixedHeight(10)
+        progress_layout.addWidget(self._update_progress_label)
+        progress_layout.addWidget(self._update_progress_bar)
+        for widget in (
+            progress_widget,
+            self._update_progress_label,
+            self._update_progress_bar,
+        ):
+            widget.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._update_progress_action.setDefaultWidget(progress_widget)
+        self._update_progress_action.setVisible(False)
+        self.menu.addAction(self._update_progress_action)
+        self.menu.addSeparator()
+
+        settings_action = self.menu.addAction("Настройки")
         settings_action.triggered.connect(self._open_settings)
-        quit_action = menu.addAction("Выход")
+        quit_action = self.menu.addAction("Выход")
         quit_action.triggered.connect(QApplication.quit)
-        self.tray.setContextMenu(menu)
+        self.tray.setContextMenu(self.menu)
         self.tray.show()
 
         self.signals.toggle_recording.connect(lambda: self._on_toggle(code_mode=False))
@@ -822,6 +894,7 @@ class App:
         self.qt_app.aboutToQuit.connect(self._stop_hotkey_listener)
         if self.keys.error:
             self.tray.showMessage("Voice2Text", self.keys.error, QSystemTrayIcon.Warning, 5000)
+        QTimer.singleShot(2000, lambda: self._start_update_check(silent=True))
 
     def _tray_icon(self, state):
         variant = self.config.get("tray_icon_mono_variant", "auto")
@@ -1202,6 +1275,278 @@ class App:
                 "Voice2Text", f"Микрофон отключён: {name}. Используется системное устройство.",
                 QSystemTrayIcon.Warning, 4000,
             )
+
+    def _notify_update_info(self, title, message, msec=3000):
+        if self.config.get("hide_notifications", False):
+            return
+        self.tray.showMessage(title, message, QSystemTrayIcon.Information, msec)
+
+    def _set_update_info(self, text, enabled=False, timeout_ms=None):
+        self._update_info_generation += 1
+        generation = self._update_info_generation
+        if not text:
+            self.update_info_action.setVisible(False)
+            return
+        self.update_info_action.setText(text)
+        self.update_info_action.setEnabled(enabled)
+        self.update_info_action.setVisible(True)
+        if timeout_ms:
+            def clear():
+                if self._update_info_generation == generation:
+                    self.update_info_action.setVisible(False)
+
+            QTimer.singleShot(timeout_ms, clear)
+
+    def _show_available_update(self):
+        release = self._available_release
+        if release is None:
+            return
+        self._update_state = "available"
+        self._set_update_info(
+            f"Доступно обновление {release.version} — установить",
+            enabled=True,
+        )
+
+    def _check_updates_manually(self):
+        self._start_update_check(silent=False)
+
+    def _start_update_check(self, silent=False):
+        if self._update_state not in ("idle", "available"):
+            return
+        self._update_state = "checking"
+        self._silent_update_check = silent
+        self.update_check_action.setEnabled(False)
+        if not silent:
+            self._set_update_info("Проверка обновлений…")
+
+        def worker():
+            try:
+                release = check_for_update(__version__)
+            except Exception as e:
+                log.warning("Проверка обновлений не удалась: %s", e)
+                self._update_bridge.check_failed.emit(str(e))
+            else:
+                self._update_bridge.check_finished.emit(release)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_check_finished(self, release):
+        silent = self._silent_update_check
+        self._silent_update_check = False
+        self.update_check_action.setEnabled(True)
+        if release is None:
+            self._available_release = None
+            self._update_state = "idle"
+            if silent:
+                self._set_update_info("")
+            else:
+                self._set_update_info(
+                    f"Установлена последняя версия ({__version__})",
+                    timeout_ms=8000,
+                )
+                self._notify_update_info(
+                    "Voice2Text",
+                    f"Установлена последняя версия ({__version__})",
+                )
+            return
+
+        self._available_release = release
+        self._show_available_update()
+        self._notify_update_info(
+            "Voice2Text",
+            f"Доступно обновление {release.version}. "
+            "Правый клик по значку → установить.",
+            6000,
+        )
+
+    def _on_update_check_failed(self, message):
+        silent = self._silent_update_check
+        self._silent_update_check = False
+        self.update_check_action.setEnabled(True)
+        if self._available_release is not None:
+            self._show_available_update()
+            return
+        self._update_state = "idle"
+        if silent:
+            self._set_update_info("")
+            return
+        short = _shorten(message)
+        self._set_update_info(
+            f"Не удалось проверить обновления: {short}",
+            timeout_ms=12000,
+        )
+        self.tray.showMessage(
+            "Voice2Text — Обновление",
+            f"Не удалось проверить обновления: {_shorten(message, 200)}",
+            QSystemTrayIcon.Warning,
+            6000,
+        )
+
+    def _on_update_info_triggered(self):
+        if self._update_state != "available" or self._available_release is None:
+            return
+        release = self._available_release
+        if not release.asset_url:
+            self._show_update_error(f"В релизе {release.version} нет .deb-пакета")
+            return
+        if not shutil.which("pkexec"):
+            self._show_update_error(
+                "Не найден pkexec (polkit) — установить обновление нельзя"
+            )
+            return
+
+        self._update_state = "downloading"
+        self.update_check_action.setEnabled(False)
+        self._set_update_info(f"Скачивание обновления {release.version}…")
+        self._update_progress_label.setText("0%")
+        self._update_progress_bar.setRange(0, 0)
+        self._update_progress_action.setVisible(True)
+        self.menu.update()
+
+        def worker():
+            try:
+                path = download_update(
+                    release,
+                    updates_cache_dir(),
+                    progress=lambda downloaded, total: (
+                        self._update_bridge.download_progress.emit(downloaded, total)
+                    ),
+                )
+                self._update_bridge.installing.emit()
+                install_update(path)
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                self._update_bridge.installed.emit()
+            except Exception as e:
+                log.error("Ошибка обновления: %s", e)
+                self._update_bridge.failed.emit(str(e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_download_progress(self, downloaded, total):
+        if self._update_state != "downloading":
+            return
+        if total > 0:
+            percent = min(100, int(downloaded * 100 / total))
+            self._update_progress_bar.setRange(0, 100)
+            self._update_progress_bar.setValue(percent)
+            self._update_progress_label.setText(
+                f"{percent}% • {_format_size(downloaded)} из {_format_size(total)}"
+            )
+        else:
+            self._update_progress_bar.setRange(0, 0)
+            self._update_progress_label.setText(_format_size(downloaded))
+
+    def _on_update_installing(self):
+        release = self._available_release
+        version = release.version if release is not None else ""
+        self._update_state = "installing"
+        self._update_progress_action.setVisible(False)
+        self._set_update_info(
+            f"Установка обновления {version}… подтвердите пароль",
+            enabled=False,
+        )
+        self.menu.update()
+
+    def _show_update_error(self, message):
+        log.error("Ошибка обновления: %s", message)
+        self._update_progress_action.setVisible(False)
+        if self._available_release is not None:
+            self._show_available_update()
+        else:
+            self._update_state = "idle"
+            self._set_update_info(
+                f"Ошибка обновления: {_shorten(message)}",
+                timeout_ms=15000,
+            )
+        self.update_check_action.setEnabled(True)
+        self.menu.update()
+        self.tray.showMessage(
+            "Voice2Text — Обновление",
+            _shorten(message, 200),
+            QSystemTrayIcon.Warning,
+            8000,
+        )
+
+    def _on_update_failed(self, message):
+        self._show_update_error(message)
+
+    def _on_update_installed(self):
+        release = self._available_release
+        version = release.version if release is not None else ""
+        self._update_state = "restarting"
+        self.update_check_action.setEnabled(False)
+        self._update_progress_action.setVisible(False)
+        self._set_update_info(
+            f"Обновление {version} установлено — перезапуск…",
+            enabled=False,
+        )
+        self.menu.update()
+        log.info("Обновление установлено, перезапуск приложения")
+        self._notify_update_info(
+            "Voice2Text",
+            "Обновление установлено. Перезапуск…",
+        )
+        QTimer.singleShot(500, self._restart_application)
+
+    def _restart_application(self):
+        try:
+            launcher = shutil.which("voice2text")
+            if launcher:
+                command = [
+                    "/bin/sh",
+                    "-c",
+                    'sleep 0.5; exec "$1"',
+                    "sh",
+                    launcher,
+                ]
+                cwd = None
+            else:
+                root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                command = [
+                    "/bin/sh",
+                    "-c",
+                    'sleep 0.5; exec "$1" -m voice2text',
+                    "sh",
+                    sys.executable,
+                ]
+                cwd = root
+            subprocess.Popen(
+                command,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except Exception as e:
+            log.error("Не удалось перезапустить Voice2Text: %s", e)
+            self._update_state = "idle"
+            self._available_release = None
+            self.update_check_action.setEnabled(True)
+            self._set_update_info(
+                "Обновление установлено — запустите Voice2Text вручную",
+                timeout_ms=15000,
+            )
+            self.tray.showMessage(
+                "Voice2Text — Обновление",
+                f"Обновление установлено, но перезапуск не удался: {e}",
+                QSystemTrayIcon.Warning,
+                8000,
+            )
+            return
+        if self.state == "recording":
+            try:
+                self.recorder.stop()
+            except Exception:
+                pass
+        self._level_timer.stop()
+        self._live_timer.stop()
+        self.overlay.hide_overlay()
+        self.qt_app.quit()
 
     def _open_settings(self):
         dialog = SettingsDialog(self.config)

@@ -1,0 +1,10 @@
+Package: voice2text
+Version: @VERSION@
+Section: utils
+Priority: optional
+Architecture: amd64
+Depends: python3 (>= 3.10), python3-venv, python3-pip, xdotool, pulseaudio-utils, xclip, wl-clipboard, pkexec | policykit-1
+Maintainer: Ilshat Minnibaev <ilshatminnibaev@gmail.com>
+Description: Voice to text transcription tool
+ Records audio via hotkey and transcribes it using Whisper, Gemini, Google STT, or Deepgram (streaming).
+ Pastes the result into the active window automatically.

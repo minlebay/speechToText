@@ -1,0 +1,43 @@
+#!/bin/bash
+set -e
+
+INSTALL_DIR="/usr/share/voice2text"
+VENV="$INSTALL_DIR/venv"
+REQ_HASH_FILE="$INSTALL_DIR/.requirements.sha256"
+
+needs_venv=0
+if [ ! -x "$VENV/bin/python" ]; then
+    needs_venv=1
+else
+    venv_python=$(sed -n 's/^version *= *\([0-9]*\.[0-9]*\).*/\1/p' "$VENV/pyvenv.cfg" 2>/dev/null)
+    system_python=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+    if [ -z "$venv_python" ] || [ "$venv_python" != "$system_python" ]; then
+        needs_venv=1
+    fi
+fi
+
+if [ "$needs_venv" -eq 1 ]; then
+    echo "Создание виртуального окружения..."
+    python3 -m venv --clear "$VENV"
+    "$VENV/bin/pip" install --quiet --upgrade pip
+fi
+
+requirements_hash=$(sha256sum "$INSTALL_DIR/requirements.txt" | awk '{print $1}')
+if [ "$needs_venv" -eq 1 ] || [ ! -f "$REQ_HASH_FILE" ] || \
+   [ "$(cat "$REQ_HASH_FILE" 2>/dev/null)" != "$requirements_hash" ]; then
+    echo "Установка Python-зависимостей..."
+    "$VENV/bin/pip" install --quiet -r "$INSTALL_DIR/requirements.txt"
+    echo "$requirements_hash" > "$REQ_HASH_FILE"
+fi
+
+echo "Установка иконки..."
+install -D -m644 "$INSTALL_DIR/voice2text/assets/voice2text.svg" \
+    /usr/share/icons/hicolor/scalable/apps/voice2text.svg
+gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
+
+echo "Применение udev-правила для /dev/uinput..."
+udevadm control --reload-rules 2>/dev/null || true
+udevadm trigger --name-match=uinput 2>/dev/null || true
+
+echo "Voice2Text установлен. Запуск: voice2text"
+echo "API-ключи задаются в меню трея: Настройки → API-ключи (KDE Wallet)."

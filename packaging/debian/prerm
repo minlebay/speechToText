@@ -1,0 +1,15 @@
+#!/bin/bash
+set -e
+
+case "${1:-}" in
+    remove|deconfigure)
+        rm -rf /usr/share/voice2text/venv
+        rm -f /usr/share/voice2text/.requirements.sha256
+        rm -f /usr/share/icons/hicolor/scalable/apps/voice2text.svg
+        gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
+        ;;
+    upgrade|failed-upgrade|abort-upgrade)
+        # При обновлении пакета venv сохраняется: postinst переустановит
+        # зависимости только при смене версии Python или requirements.txt.
+        ;;
+esac
