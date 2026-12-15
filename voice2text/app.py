@@ -875,6 +875,8 @@ class App:
 
         settings_action = self.menu.addAction("Настройки")
         settings_action.triggered.connect(self._open_settings)
+        self.version_action = self.menu.addAction(f"Версия {__version__}")
+        self.version_action.setEnabled(False)
         quit_action = self.menu.addAction("Выход")
         quit_action.triggered.connect(QApplication.quit)
         self.tray.setContextMenu(self.menu)
