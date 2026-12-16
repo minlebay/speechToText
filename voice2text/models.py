@@ -1,4 +1,4 @@
-"""Локальные модели распознавания (Whisper, GigaAM): проверка и скачивание.
+"""Локальные модели распознавания (Whisper, GigaAM, Parakeet): проверка и скачивание.
 
 Модуль не импортирует torch/faster-whisper, поэтому его можно звать из окна
 настроек, даже если тяжёлые зависимости ещё не установлены.
@@ -12,7 +12,7 @@ import urllib.request
 
 log = logging.getLogger(__name__)
 
-LOCAL_ENGINES = ("whisper", "gigaam")
+LOCAL_ENGINES = ("whisper", "gigaam", "parakeet")
 
 # --- GigaAM ---
 
@@ -35,6 +35,22 @@ _GIGAAM_MD5 = {
     "v4_rnnt.ckpt": "af1027b4fa8b306c7aa1974e4b740fe0",
     "v4_ctc.ckpt": "7f81bb7c82588bf3f6956e9ca6ce9451",
     "vad.ckpt": "de4f63d34555b07278c7e3022e2b4b7f",
+}
+
+# --- Parakeet (NVIDIA Parakeet TDT 0.6B v3, ONNX-экспорт для onnx-asr) ---
+
+PARAKEET_MODEL = "tdt-0.6b-v3"
+_PARAKEET_REPO = "istupakov/parakeet-tdt-0.6b-v3-onnx"
+# Ревизия зафиксирована: экспорт от 16.12.2026 с onnx-asr 0.13 выдаёт мусор
+# вместо текста, а этот (август 2025) распознаёт нормально.
+_PARAKEET_REVISION = "8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce"
+PARAKEET_DIR = os.path.expanduser(f"~/.cache/voice2text/parakeet-{PARAKEET_MODEL}")
+# int8-веса: ~0,67 ГБ вместо ~2,5 ГБ, на CPU быстрее при той же точности.
+_PARAKEET_SHA256 = {
+    "config.json": "666903c76b9798caf2c210afd4f6cd60b08a8dbf9800ec8d7a3bc0d2148ac466",
+    "vocab.txt": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+    "decoder_joint-model.int8.onnx": "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
+    "encoder-model.int8.onnx": "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
 }
 
 # --- Whisper (faster-whisper, кэш Hugging Face) ---
@@ -63,6 +79,7 @@ MODEL_SIZES = {
     ("whisper", "large-v3"): "~3 ГБ",
     ("gigaam", "v4_rnnt"): "~470 МБ",
     ("gigaam", "v4_ctc"): "~460 МБ",
+    ("parakeet", PARAKEET_MODEL): "~670 МБ",
 }
 
 _CHUNK = 256 * 1024
@@ -91,7 +108,15 @@ def _whisper_cached(model):
     return isinstance(path, str) and os.path.isfile(path)
 
 
+def _parakeet_missing(model):
+    if model != PARAKEET_MODEL:
+        raise ValueError(f"Неизвестная модель Parakeet: {model}")
+    return [f for f in _PARAKEET_SHA256 if not os.path.isfile(os.path.join(PARAKEET_DIR, f))]
+
+
 def is_downloaded(engine, model):
+    if engine == "parakeet":
+        return not _parakeet_missing(model)
     if engine == "gigaam":
         return not _gigaam_missing(model)
     if engine == "whisper":
@@ -100,33 +125,35 @@ def is_downloaded(engine, model):
 
 
 def _md5(path):
-    h = hashlib.md5()
+    return _file_hash(path, hashlib.md5())
+
+
+def _file_hash(path, h):
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
-def _download_gigaam(model, progress, cancel):
-    missing = _gigaam_missing(model)
-    os.makedirs(GIGAAM_CACHE_DIR, exist_ok=True)
-
+def _download_files(urls, dest_dir, check, progress, cancel):
+    """Качает {имя: url} в dest_dir через .part-файлы; check(имя, путь) бросает
+    ошибку, если файл битый. Прогресс — общий по байтам всех файлов."""
+    os.makedirs(dest_dir, exist_ok=True)
     sizes = {}
-    for name in missing:
-        req = urllib.request.Request(f"{GIGAAM_URL_DIR}/{name}", method="HEAD")
+    for name, url in urls.items():
+        req = urllib.request.Request(url, method="HEAD")
         with urllib.request.urlopen(req, timeout=30) as resp:
             sizes[name] = int(resp.headers.get("Content-Length") or 0)
     total = sum(sizes.values())
     done = 0
     progress(done, total)
 
-    for name in missing:
-        final_path = os.path.join(GIGAAM_CACHE_DIR, name)
+    for name, url in urls.items():
+        final_path = os.path.join(dest_dir, name)
         part_path = final_path + ".part"
-        log.info("Скачивание GigaAM: %s", name)
+        log.info("Скачивание %s", url)
         try:
-            with urllib.request.urlopen(f"{GIGAAM_URL_DIR}/{name}", timeout=60) as resp, \
-                    open(part_path, "wb") as out:
+            with urllib.request.urlopen(url, timeout=60) as resp, open(part_path, "wb") as out:
                 while True:
                     if cancel.is_set():
                         raise DownloadCancelled()
@@ -136,14 +163,34 @@ def _download_gigaam(model, progress, cancel):
                     out.write(chunk)
                     done += len(chunk)
                     progress(done, total)
-            expected = _GIGAAM_MD5.get(name)
-            if expected and _md5(part_path) != expected:
-                raise RuntimeError(f"контрольная сумма {name} не совпала, попробуйте ещё раз")
+            check(name, part_path)
             os.replace(part_path, final_path)
         except BaseException:
             if os.path.exists(part_path):
                 os.remove(part_path)
             raise
+
+
+def _download_gigaam(model, progress, cancel):
+    urls = {name: f"{GIGAAM_URL_DIR}/{name}" for name in _gigaam_missing(model)}
+
+    def check(name, path):
+        expected = _GIGAAM_MD5.get(name)
+        if expected and _md5(path) != expected:
+            raise RuntimeError(f"контрольная сумма {name} не совпала, попробуйте ещё раз")
+
+    _download_files(urls, GIGAAM_CACHE_DIR, check, progress, cancel)
+
+
+def _download_parakeet(model, progress, cancel):
+    base = f"https://huggingface.co/{_PARAKEET_REPO}/resolve/{_PARAKEET_REVISION}"
+    urls = {name: f"{base}/{name}" for name in _parakeet_missing(model)}
+
+    def check(name, path):
+        if _file_hash(path, hashlib.sha256()) != _PARAKEET_SHA256[name]:
+            raise RuntimeError(f"контрольная сумма {name} не совпала, попробуйте ещё раз")
+
+    _download_files(urls, PARAKEET_DIR, check, progress, cancel)
 
 
 def _download_whisper(model, progress, cancel):
@@ -168,6 +215,8 @@ def download(engine, model, progress=None, cancel=None):
     log.info("Скачивание модели %s/%s", engine, model)
     if engine == "gigaam":
         _download_gigaam(model, progress, cancel)
+    elif engine == "parakeet":
+        _download_parakeet(model, progress, cancel)
     elif engine == "whisper":
         _download_whisper(model, progress, cancel)
     else:

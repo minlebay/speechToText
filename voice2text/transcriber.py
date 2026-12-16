@@ -197,6 +197,123 @@ def _gigaam_longform_text(model, model_name, path):
     return " ".join(texts)
 
 
+# --- Parakeet (NVIDIA Parakeet TDT 0.6B v3 через onnx-asr, локально) ---
+
+# Длинную запись режем на куски по самым тихим местам: модель принимает
+# не больше ~400 с, а на кусках до 30 с и точнее, и быстрее (внимание
+# в энкодере растёт квадратично от длины).
+_PARAKEET_CHUNK_MAX_SEC = 30.0
+_PARAKEET_CHUNK_MIN_SEC = 20.0
+_PARAKEET_FRAME_SEC = 0.1
+
+_parakeet_model = None
+_parakeet_lock = threading.Lock()
+_parakeet_infer_lock = threading.Lock()
+# Как у GigaAM: закончившиеся куски не пересчитываем для живого текста и итога.
+_parakeet_chunk_cache = collections.OrderedDict()
+_PARAKEET_CHUNK_CACHE_SIZE = 64
+
+
+def parakeet_available():
+    """True, если onnx-asr и onnxruntime установлены в окружении."""
+    import importlib.util
+
+    return all(importlib.util.find_spec(m) is not None for m in ("onnx_asr", "onnxruntime"))
+
+
+def _get_parakeet_model():
+    global _parakeet_model
+    with _parakeet_lock:
+        if _parakeet_model is None:
+            import onnx_asr
+
+            from voice2text.models import PARAKEET_DIR
+
+            log.info("Загрузка модели Parakeet из %s...", PARAKEET_DIR)
+            _parakeet_model = onnx_asr.load_model(
+                "nemo-parakeet-tdt-0.6b-v3", PARAKEET_DIR, quantization="int8"
+            )
+            log.info("Модель Parakeet загружена")
+        return _parakeet_model
+
+
+def unload_parakeet_model():
+    global _parakeet_model
+    with _parakeet_lock:
+        _parakeet_chunk_cache.clear()
+        if _parakeet_model is not None:
+            log.info("Выгрузка модели Parakeet из памяти")
+            _parakeet_model = None
+            import gc
+
+            gc.collect()
+
+
+def _parakeet_chunks(audio, sample_rate=SAMPLE_RATE):
+    """Режет звук на куски до 30 с по самой тихой 0,1-секундной рамке между
+    20-й и 30-й секундой куска. Граница зависит только от звука до неё,
+    поэтому при дописывании записи ранние куски не меняются."""
+    max_len = int(_PARAKEET_CHUNK_MAX_SEC * sample_rate)
+    min_len = int(_PARAKEET_CHUNK_MIN_SEC * sample_rate)
+    frame = int(_PARAKEET_FRAME_SEC * sample_rate)
+    chunks = []
+    start = 0
+    while len(audio) - start > max_len:
+        window = audio[start + min_len:start + max_len]
+        frames = window[: len(window) // frame * frame].reshape(-1, frame)
+        quietest = int((frames.astype("float64") ** 2).mean(axis=1).argmin())
+        cut = start + min_len + quietest * frame + frame // 2
+        chunks.append(audio[start:cut])
+        start = cut
+    chunks.append(audio[start:])
+    return chunks
+
+
+def transcribe_parakeet(audio_wav):
+    try:
+        import numpy as np
+
+        from voice2text.models import PARAKEET_MODEL, is_downloaded
+
+        if not parakeet_available():
+            raise RuntimeError("onnx-asr не установлен. Переустановите пакет voice2text")
+        if not is_downloaded("parakeet", PARAKEET_MODEL):
+            raise RuntimeError("Модель Parakeet не скачана. Скачайте её в настройках")
+
+        with wave.open(io.BytesIO(audio_wav), "rb") as wf:
+            rate = wf.getframerate()
+            audio = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+        log.info("Parakeet транскрипция (%d байт, %.1f с)", len(audio_wav), len(audio) / float(rate or 1))
+
+        model = _get_parakeet_model()
+        texts = []
+        reused = 0
+        with _parakeet_infer_lock:
+            chunks = _parakeet_chunks(audio, rate)
+            for chunk in chunks:
+                key = hashlib.sha1(chunk.tobytes()).hexdigest()
+                text = _parakeet_chunk_cache.get(key)
+                if text is None:
+                    samples = chunk.astype(np.float32) / 32768.0
+                    text = model.recognize(samples, sample_rate=rate).strip() if len(chunk) else ""
+                    _parakeet_chunk_cache[key] = text
+                    while len(_parakeet_chunk_cache) > _PARAKEET_CHUNK_CACHE_SIZE:
+                        _parakeet_chunk_cache.popitem(last=False)
+                else:
+                    _parakeet_chunk_cache.move_to_end(key)
+                    reused += 1
+                if text:
+                    texts.append(text)
+        log.debug("Parakeet: кусков %d, из них готовых %d", len(chunks), reused)
+
+        result = " ".join(texts)
+        log.info("Транскрипция получена: %d символов", len(result))
+        return result
+    except Exception as e:
+        log.error("Ошибка Parakeet транскрипции: %s", e)
+        raise RuntimeError(f"Ошибка транскрипции: {e}") from e
+
+
 def preload_model(backend, whisper_model="base", gigaam_model="v4_rnnt"):
     """Загружает локальную модель в фоне, чтобы первая диктовка не ждала.
     Ничего не скачивает: модель должна быть уже загружена на диск."""
@@ -214,6 +331,13 @@ def preload_model(backend, whisper_model="base", gigaam_model="v4_rnnt"):
             return None
         def load():
             _get_whisper_model(whisper_model)
+    elif backend == "parakeet":
+        from voice2text.models import PARAKEET_MODEL
+
+        if not parakeet_available() or not is_downloaded("parakeet", PARAKEET_MODEL):
+            return None
+        def load():
+            _get_parakeet_model()
     else:
         return None
 
@@ -439,6 +563,8 @@ def transcribe(audio_wav, language="ru", backend="whisper", api_key="", whisper_
         return transcribe_whisper(audio_wav, language, whisper_model)
     elif backend == "gigaam":
         return transcribe_gigaam(audio_wav, gigaam_model)
+    elif backend == "parakeet":
+        return transcribe_parakeet(audio_wav)
     elif backend == "google_stt":
         return transcribe_google_stt(audio_wav, language, google_credentials)
     elif backend == "deepgram":

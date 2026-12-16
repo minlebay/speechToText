@@ -4,6 +4,8 @@ sounddevice>=0.4
 numpy>=1.24
 google-genai>=1.0
 faster-whisper>=1.2.1
+# Parakeet (ONNX). Версия зафиксирована вместе с ревизией модели в models.py.
+onnx-asr[cpu]==0.13.*
 google-cloud-speech>=2.0
 python-xlib>=0.33
 evdev>=1.6

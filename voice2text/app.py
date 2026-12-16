@@ -55,7 +55,12 @@ from voice2text.config import (
 from voice2text.desktop import KeySender, get_selected_text, is_wayland, set_clipboard
 from voice2text.hotkeys import KGlobalAccelHotkeys, hotkey_to_qt
 from voice2text.icons import make_tray_icon
-from voice2text.models import LOCAL_ENGINES, MODEL_SIZES, DownloadCancelled
+from voice2text.models import (
+    LOCAL_ENGINES,
+    MODEL_SIZES,
+    PARAKEET_MODEL,
+    DownloadCancelled,
+)
 from voice2text.models import download as download_model
 from voice2text.models import is_downloaded as model_is_downloaded
 from voice2text.overlay import OverlayWindow, compute_level
@@ -134,9 +139,11 @@ from voice2text.deepgram_stream import DeepgramStream, is_flux
 from voice2text.transcriber import (
     GIGAAM_MODELS,
     gigaam_available,
+    parakeet_available,
     preload_model,
     transcribe,
     unload_gigaam_model,
+    unload_parakeet_model,
     unload_whisper_model,
 )
 
@@ -429,7 +436,7 @@ class SettingsDialog(QDialog):
         self._speech_form = speech_form
 
         self.backend_combo = QComboBox()
-        self.backend_combo.addItems(["whisper", "gigaam", "gemini", "google_stt", "deepgram"])
+        self.backend_combo.addItems(["whisper", "gigaam", "parakeet", "gemini", "google_stt", "deepgram"])
         self.backend_combo.setCurrentText(config.get("backend", "whisper"))
         speech_form.addRow("Движок:", self.backend_combo)
 
@@ -437,7 +444,8 @@ class SettingsDialog(QDialog):
         self.language_edit.setToolTip(
             "Основной язык для Whisper, Gemini и Google STT.\n"
             "Deepgram это поле не использует — там язык выбирается в настройке «Язык Deepgram».\n"
-            "GigaAM распознаёт только русский и это поле тоже не использует."
+            "GigaAM распознаёт только русский и это поле тоже не использует.\n"
+            "Parakeet определяет язык сам (25 европейских, включая русский)."
         )
         speech_form.addRow("Язык:", self.language_edit)
 
@@ -457,7 +465,16 @@ class SettingsDialog(QDialog):
         self.gigaam_model_combo.setCurrentText(config.get("gigaam_model", "v4_rnnt"))
         speech_form.addRow("GigaAM модель:", self.gigaam_model_combo)
 
-        # Статус и скачивание локальной модели (Whisper / GigaAM).
+        self.parakeet_model_label = QLabel(f"Parakeet {PARAKEET_MODEL.upper()} (int8)")
+        self.parakeet_model_label.setToolTip(
+            "NVIDIA Parakeet TDT 0.6B v3 — локально, офлайн, через ONNX Runtime.\n"
+            "Многоязычная: 25 европейских языков, включая русский и английский;\n"
+            "язык определяет сама, с пунктуацией и заглавными буквами.\n"
+            "Модель (~0,67 ГБ) скачивается в ~/.cache/voice2text."
+        )
+        speech_form.addRow("Parakeet модель:", self.parakeet_model_label)
+
+        # Статус и скачивание локальной модели (Whisper / GigaAM / Parakeet).
         self.model_row = QWidget()
         model_row_layout = QHBoxLayout(self.model_row)
         model_row_layout.setContentsMargins(0, 0, 0, 0)
@@ -529,6 +546,7 @@ class SettingsDialog(QDialog):
         self._model_rows = {
             "whisper": (self.whisper_model_combo,),
             "gigaam": (self.gigaam_model_combo,),
+            "parakeet": (self.parakeet_model_label,),
             "gemini": (self.gemini_model_combo,),
             "deepgram": (self.deepgram_model_combo, self.deepgram_language_combo),
         }
@@ -844,7 +862,7 @@ class SettingsDialog(QDialog):
             for field in fields:
                 self._set_form_row_visible(self._speech_form, field, name == backend)
         self._set_form_row_visible(
-            self._speech_form, self.language_edit, backend not in ("deepgram", "gigaam")
+            self._speech_form, self.language_edit, backend not in ("deepgram", "gigaam", "parakeet")
         )
         self._set_form_row_visible(self._speech_form, self.sanitize_checkbox, backend == "gemini")
         self._set_form_row_visible(self._speech_form, self.model_row, backend in LOCAL_ENGINES)
@@ -856,6 +874,8 @@ class SettingsDialog(QDialog):
             return backend, self.whisper_model_combo.currentText()
         if backend == "gigaam":
             return backend, self.gigaam_model_combo.currentText()
+        if backend == "parakeet":
+            return backend, PARAKEET_MODEL
         return None
 
     def _refresh_model_status(self, *_):
@@ -1110,7 +1130,7 @@ class App:
         self._update_check_timer.start()
 
     def _preload_local_model(self):
-        """Локальную модель (Whisper/GigaAM) грузим сразу, а не на первой диктовке."""
+        """Локальную модель (Whisper/GigaAM/Parakeet) грузим сразу, а не на первой диктовке."""
         preload_model(
             self.config.get("backend", "whisper"),
             whisper_model=self.config.get("whisper_model", "base"),
@@ -1227,6 +1247,10 @@ class App:
                 "GigaAM не установлен. Переустановите пакет voice2text "
                 "или выполните scripts/install_gigaam.sh."
             )
+        if backend == "parakeet" and not parakeet_available():
+            return "onnx-asr не установлен. Переустановите пакет voice2text."
+        if backend == "parakeet" and not model_is_downloaded("parakeet", PARAKEET_MODEL):
+            return "Модель Parakeet не скачана. Скачайте её в Настройках (~0,67 ГБ)."
         if backend == "deepgram" and not get_deepgram_api_key():
             return "API-ключ Deepgram не задан. Добавьте его в Настройки → API-ключи."
         if backend == "google_stt" and not get_google_service_account():
@@ -1806,6 +1830,8 @@ class App:
                 or new_config.get("gigaam_model") != old_gigaam_model
             ):
                 unload_gigaam_model()
+            if old_backend == "parakeet" and new_config.get("backend") != "parakeet":
+                unload_parakeet_model()
             if (
                 new_config.get("backend") != old_backend
                 or new_config.get("gigaam_model") != old_gigaam_model
