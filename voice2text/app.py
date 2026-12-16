@@ -55,6 +55,9 @@ from voice2text.config import (
 from voice2text.desktop import KeySender, get_selected_text, is_wayland, set_clipboard
 from voice2text.hotkeys import KGlobalAccelHotkeys, hotkey_to_qt
 from voice2text.icons import make_tray_icon
+from voice2text.models import LOCAL_ENGINES, MODEL_SIZES, DownloadCancelled
+from voice2text.models import download as download_model
+from voice2text.models import is_downloaded as model_is_downloaded
 from voice2text.overlay import OverlayWindow, compute_level
 from voice2text.secrets import (
     ANTHROPIC_API_KEY,
@@ -292,6 +295,72 @@ class DeviceMonitor(QObject):
 
 
 
+class ModelDownloadBridge(QObject):
+    progress = pyqtSignal(str, str, object, object)  # движок, модель, байт скачано, всего (0 — неизвестно)
+    finished = pyqtSignal(str, str, str)  # движок, модель, ошибка ("" — успех)
+
+
+class ModelDownloader:
+    """Одна фоновая загрузка локальной модели за раз. Живёт дольше окна
+    настроек: если окно закрыть, загрузка продолжится и будет видна
+    при следующем открытии."""
+
+    def __init__(self):
+        self.bridge = ModelDownloadBridge()
+        self.active = None  # (движок, модель)
+        self.last_progress = (0, 0)
+        self._cancel = None
+
+    def start(self, engine, model):
+        if self.active is not None:
+            return False
+        self.active = (engine, model)
+        self.last_progress = (0, 0)
+        self._cancel = threading.Event()
+        cancel = self._cancel
+        last_percent = [-1]
+
+        def on_progress(done, total):
+            percent = int(done * 100 / total) if total else -1
+            if percent != last_percent[0] or done == 0:
+                last_percent[0] = percent
+                self.last_progress = (done, total)
+                self.bridge.progress.emit(engine, model, done, total)
+
+        def worker():
+            error = ""
+            try:
+                download_model(engine, model, progress=on_progress, cancel=cancel)
+            except DownloadCancelled:
+                error = "Скачивание отменено"
+            except Exception as e:
+                log.error("Не удалось скачать модель %s/%s: %s", engine, model, e)
+                error = f"Не удалось скачать: {e}"
+            self.active = None
+            self.bridge.finished.emit(engine, model, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def cancel(self):
+        if self._cancel is not None:
+            self._cancel.set()
+
+
+_model_downloader = None
+
+
+def model_downloader():
+    global _model_downloader
+    if _model_downloader is None:
+        _model_downloader = ModelDownloader()
+    return _model_downloader
+
+
+def _format_mb(n):
+    return f"{n / (1024 * 1024):.0f} МБ"
+
+
 class SettingsDialog(QDialog):
     def __init__(self, config, parent=None):
         super().__init__(parent)
@@ -386,6 +455,29 @@ class SettingsDialog(QDialog):
         )
         self.gigaam_model_combo.setCurrentText(config.get("gigaam_model", "v4_rnnt"))
         speech_form.addRow("GigaAM модель:", self.gigaam_model_combo)
+
+        # Статус и скачивание локальной модели (Whisper / GigaAM).
+        self.model_row = QWidget()
+        model_row_layout = QHBoxLayout(self.model_row)
+        model_row_layout.setContentsMargins(0, 0, 0, 0)
+        self.model_status_label = QLabel()
+        self.model_progress = QProgressBar()
+        self.model_progress.setVisible(False)
+        self.model_download_button = QPushButton("Скачать")
+        self.model_download_button.setToolTip(
+            "Скачать модель заранее, чтобы первое распознавание не ждало загрузки."
+        )
+        self.model_download_button.clicked.connect(self._on_model_download_clicked)
+        model_row_layout.addWidget(self.model_status_label, 1)
+        model_row_layout.addWidget(self.model_progress, 1)
+        model_row_layout.addWidget(self.model_download_button)
+        speech_form.addRow("Локальная модель:", self.model_row)
+
+        self._downloader = model_downloader()
+        self._downloader.bridge.progress.connect(self._on_model_download_progress)
+        self._downloader.bridge.finished.connect(self._on_model_download_finished)
+        self.whisper_model_combo.currentTextChanged.connect(self._refresh_model_status)
+        self.gigaam_model_combo.currentTextChanged.connect(self._refresh_model_status)
 
         self.gemini_model_combo = QComboBox()
         self.gemini_model_combo.addItems([
@@ -754,6 +846,96 @@ class SettingsDialog(QDialog):
             self._speech_form, self.language_edit, backend not in ("deepgram", "gigaam")
         )
         self._set_form_row_visible(self._speech_form, self.sanitize_checkbox, backend == "gemini")
+        self._set_form_row_visible(self._speech_form, self.model_row, backend in LOCAL_ENGINES)
+        self._refresh_model_status()
+
+    def _selected_local_model(self):
+        backend = self.backend_combo.currentText()
+        if backend == "whisper":
+            return backend, self.whisper_model_combo.currentText()
+        if backend == "gigaam":
+            return backend, self.gigaam_model_combo.currentText()
+        return None
+
+    def _refresh_model_status(self, *_):
+        selected = self._selected_local_model()
+        if selected is None:
+            return
+        active = self._downloader.active
+        if active == selected:
+            done, total = self._downloader.last_progress
+            self._show_model_progress(done, total)
+            self.model_download_button.setText("Отменить")
+            self.model_download_button.setEnabled(True)
+            # Загрузку Whisper (через Hugging Face) прервать на ходу нельзя.
+            self.model_download_button.setVisible(selected[0] != "whisper")
+            return
+        self.model_progress.setVisible(False)
+        self.model_status_label.setVisible(True)
+        self.model_download_button.setText("Скачать")
+        try:
+            downloaded = model_is_downloaded(*selected)
+        except Exception as e:
+            log.warning("Не удалось проверить модель %s/%s: %s", *selected, e)
+            downloaded = False
+        if downloaded:
+            self.model_status_label.setText("Скачана")
+            self.model_download_button.setVisible(False)
+            return
+        size = MODEL_SIZES.get(selected)
+        self.model_status_label.setText(f"Не скачана ({size})" if size else "Не скачана")
+        self.model_download_button.setVisible(True)
+        if active is not None:
+            self.model_download_button.setEnabled(False)
+            self.model_download_button.setToolTip(
+                f"Сейчас скачивается {active[0]} {active[1]} — дождитесь окончания."
+            )
+        else:
+            self.model_download_button.setEnabled(True)
+            self.model_download_button.setToolTip(
+                "Скачать модель заранее, чтобы первое распознавание не ждало загрузки."
+            )
+
+    def _show_model_progress(self, done, total):
+        self.model_status_label.setVisible(False)
+        self.model_progress.setVisible(True)
+        if total:
+            self.model_progress.setRange(0, 1000)
+            self.model_progress.setValue(int(done * 1000 / total))
+            self.model_progress.setFormat(f"{_format_mb(done)} из {_format_mb(total)}")
+        else:
+            self.model_progress.setRange(0, 0)  # «идёт», объём неизвестен
+            self.model_progress.setFormat("Скачивание…")
+
+    def _on_model_download_clicked(self):
+        selected = self._selected_local_model()
+        if selected is None:
+            return
+        if self._downloader.active == selected:
+            self._downloader.cancel()
+            self.model_download_button.setEnabled(False)
+            return
+        if self._downloader.start(*selected):
+            self._refresh_model_status()
+
+    def _on_model_download_progress(self, engine, model, done, total):
+        if self._selected_local_model() == (engine, model):
+            self._show_model_progress(done, total)
+
+    def _on_model_download_finished(self, engine, model, error):
+        self._refresh_model_status()
+        if error and self._selected_local_model() == (engine, model):
+            self.model_status_label.setText(error)
+            self.model_status_label.setToolTip(error)
+
+    def done(self, result):
+        # Загрузка может пережить окно — отцепляемся от её сигналов.
+        try:
+            self._downloader.bridge.progress.disconnect(self._on_model_download_progress)
+            self._downloader.bridge.finished.disconnect(self._on_model_download_finished)
+        except TypeError:
+            pass
+        super().done(result)
 
     def _update_realtime_availability(self, overlay_enabled):
         self.realtime_checkbox.setEnabled(overlay_enabled)
