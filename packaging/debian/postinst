@@ -30,6 +30,19 @@ if [ "$needs_venv" -eq 1 ] || [ ! -f "$REQ_HASH_FILE" ] || \
     echo "$requirements_hash" > "$REQ_HASH_FILE"
 fi
 
+# GigaAM (torch CPU, ~1 ГБ) ставится отдельно и не роняет установку пакета:
+# без него остальные движки работают, а в настройках будет подсказка.
+GIGAAM_HASH_FILE="$INSTALL_DIR/.gigaam.sha256"
+gigaam_hash=$(cat "$INSTALL_DIR/requirements-gigaam.txt" "$INSTALL_DIR/install_gigaam.sh" | sha256sum | awk '{print $1}')
+if [ "$needs_venv" -eq 1 ] || [ ! -f "$GIGAAM_HASH_FILE" ] || \
+   [ "$(cat "$GIGAAM_HASH_FILE" 2>/dev/null)" != "$gigaam_hash" ]; then
+    if bash "$INSTALL_DIR/install_gigaam.sh" "$VENV" "$INSTALL_DIR/requirements-gigaam.txt"; then
+        echo "$gigaam_hash" > "$GIGAAM_HASH_FILE"
+    else
+        echo "ВНИМАНИЕ: не удалось установить GigaAM, движок gigaam будет недоступен." >&2
+    fi
+fi
+
 echo "Установка иконки..."
 install -D -m644 "$INSTALL_DIR/voice2text/assets/voice2text.svg" \
     /usr/share/icons/hicolor/scalable/apps/voice2text.svg

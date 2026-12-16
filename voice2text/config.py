@@ -25,6 +25,7 @@ DEFAULTS = {
     "language": "ru",
     "backend": "whisper",
     "whisper_model": "base",
+    "gigaam_model": "v4_rnnt",
     "gemini_model": "gemini-3.8-flash",
     "deepgram_model": "flux-general-multi",
     # Код языка (ru, en, sr, de, …) или auto — автоопределение.

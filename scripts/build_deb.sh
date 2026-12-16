@@ -42,6 +42,10 @@ install -m 0644 "$ROOT/packaging/70-voice2text-uinput.rules" \
     "$STAGE/usr/lib/udev/rules.d/70-voice2text-uinput.rules"
 install -m 0644 "$ROOT/requirements.txt" \
     "$STAGE/usr/share/voice2text/requirements.txt"
+install -m 0644 "$ROOT/requirements-gigaam.txt" \
+    "$STAGE/usr/share/voice2text/requirements-gigaam.txt"
+install -m 0755 "$ROOT/scripts/install_gigaam.sh" \
+    "$STAGE/usr/share/voice2text/install_gigaam.sh"
 
 cp -R "$ROOT/voice2text/." "$STAGE/usr/share/voice2text/voice2text/"
 find "$STAGE/usr/share/voice2text/voice2text" -type d -name '__pycache__' -prune -exec rm -rf {} +

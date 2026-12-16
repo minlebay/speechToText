@@ -128,7 +128,13 @@ def _list_pulse_sources():
         pass
     return []
 from voice2text.deepgram_stream import DeepgramStream, is_flux
-from voice2text.transcriber import transcribe, unload_whisper_model
+from voice2text.transcriber import (
+    GIGAAM_MODELS,
+    gigaam_available,
+    transcribe,
+    unload_gigaam_model,
+    unload_whisper_model,
+)
 
 
 def _is_source_muted(source_name=None):
@@ -353,14 +359,15 @@ class SettingsDialog(QDialog):
         self._speech_form = speech_form
 
         self.backend_combo = QComboBox()
-        self.backend_combo.addItems(["whisper", "gemini", "google_stt", "deepgram"])
+        self.backend_combo.addItems(["whisper", "gigaam", "gemini", "google_stt", "deepgram"])
         self.backend_combo.setCurrentText(config.get("backend", "whisper"))
         speech_form.addRow("Движок:", self.backend_combo)
 
         self.language_edit = QLineEdit(config["language"])
         self.language_edit.setToolTip(
             "Основной язык для Whisper, Gemini и Google STT.\n"
-            "Deepgram это поле не использует — там язык выбирается в настройке «Язык Deepgram»."
+            "Deepgram это поле не использует — там язык выбирается в настройке «Язык Deepgram».\n"
+            "GigaAM распознаёт только русский и это поле тоже не использует."
         )
         speech_form.addRow("Язык:", self.language_edit)
 
@@ -368,6 +375,17 @@ class SettingsDialog(QDialog):
         self.whisper_model_combo.addItems(["tiny", "base", "small", "medium", "large-v3"])
         self.whisper_model_combo.setCurrentText(config.get("whisper_model", "base"))
         speech_form.addRow("Whisper модель:", self.whisper_model_combo)
+
+        self.gigaam_model_combo = QComboBox()
+        self.gigaam_model_combo.addItems(list(GIGAAM_MODELS))
+        self.gigaam_model_combo.setToolTip(
+            "GigaAM от Сбера — локально, офлайн, только русский язык.\n"
+            "v4_rnnt — точнее, с пунктуацией и заглавными буквами.\n"
+            "v4_ctc — чуть быстрее, тоже с пунктуацией.\n"
+            "При первом запуске модель (~0,5 ГБ) скачивается в ~/.cache/gigaam."
+        )
+        self.gigaam_model_combo.setCurrentText(config.get("gigaam_model", "v4_rnnt"))
+        speech_form.addRow("GigaAM модель:", self.gigaam_model_combo)
 
         self.gemini_model_combo = QComboBox()
         self.gemini_model_combo.addItems([
@@ -417,6 +435,7 @@ class SettingsDialog(QDialog):
         # Показываем только настройки выбранного движка.
         self._model_rows = {
             "whisper": (self.whisper_model_combo,),
+            "gigaam": (self.gigaam_model_combo,),
             "gemini": (self.gemini_model_combo,),
             "deepgram": (self.deepgram_model_combo, self.deepgram_language_combo),
         }
@@ -731,7 +750,9 @@ class SettingsDialog(QDialog):
         for name, fields in self._model_rows.items():
             for field in fields:
                 self._set_form_row_visible(self._speech_form, field, name == backend)
-        self._set_form_row_visible(self._speech_form, self.language_edit, backend != "deepgram")
+        self._set_form_row_visible(
+            self._speech_form, self.language_edit, backend not in ("deepgram", "gigaam")
+        )
         self._set_form_row_visible(self._speech_form, self.sanitize_checkbox, backend == "gemini")
 
     def _update_realtime_availability(self, overlay_enabled):
@@ -776,6 +797,7 @@ class SettingsDialog(QDialog):
             "language": self.language_edit.text(),
             "backend": self.backend_combo.currentText(),
             "whisper_model": self.whisper_model_combo.currentText(),
+            "gigaam_model": self.gigaam_model_combo.currentText(),
             "gemini_model": self.gemini_model_combo.currentText(),
             "deepgram_model": self.deepgram_model_combo.currentText(),
             "deepgram_language_mode": self.deepgram_language_combo.currentData(),
@@ -1008,6 +1030,11 @@ class App:
     def _backend_problem(self, backend):
         if backend == "gemini" and not get_api_key():
             return "API-ключ Gemini не задан. Добавьте его в Настройки → API-ключи."
+        if backend == "gigaam" and not gigaam_available():
+            return (
+                "GigaAM не установлен. Переустановите пакет voice2text "
+                "или выполните scripts/install_gigaam.sh."
+            )
         if backend == "deepgram" and not get_deepgram_api_key():
             return "API-ключ Deepgram не задан. Добавьте его в Настройки → API-ключи."
         if backend == "google_stt" and not get_google_service_account():
@@ -1124,6 +1151,7 @@ class App:
                                 deepgram_model=deepgram_model,
                                 deepgram_language_mode=deepgram_language_mode,
                                 google_credentials=google_credentials,
+                                gigaam_model=self.config.get("gigaam_model", "v4_rnnt"),
                             )
                             log.info(
                                 "Инструкция режима кода распознана: %d символов",
@@ -1159,7 +1187,8 @@ class App:
                                           gemini_model=gemini_model, sanitize_fillers=sanitize_fillers,
                                           deepgram_model=deepgram_model,
                                           deepgram_language_mode=deepgram_language_mode,
-                                          google_credentials=self._google_credentials)
+                                          google_credentials=self._google_credentials,
+                                          gigaam_model=self.config.get("gigaam_model", "v4_rnnt"))
                         self.signals.transcription_ready.emit(text)
                     except Exception as e:
                         self.signals.error.emit(str(e))
@@ -1253,7 +1282,8 @@ class App:
                                   gemini_model=gemini_model, sanitize_fillers=False,
                                   deepgram_model=deepgram_model,
                                   deepgram_language_mode=deepgram_language_mode,
-                                  google_credentials=google_credentials)
+                                  google_credentials=google_credentials,
+                                  gigaam_model=self.config.get("gigaam_model", "v4_rnnt"))
                 self.signals.partial_transcription_ready.emit(text)
             except Exception as e:
                 log.debug("Частичная транскрипция не удалась: %s", e)
@@ -1569,10 +1599,16 @@ class App:
             old_code_hotkey = self.config.get("code_hotkey", "<ctrl>+<alt>+c")
             old_device = self.config.get("audio_device")
             old_backend = self.config.get("backend", "whisper")
+            old_gigaam_model = self.config.get("gigaam_model", "v4_rnnt")
             self.config = new_config
             save_config(new_config)
             if old_backend == "whisper" and new_config.get("backend") != "whisper":
                 unload_whisper_model()
+            if old_backend == "gigaam" and (
+                new_config.get("backend") != "gigaam"
+                or new_config.get("gigaam_model") != old_gigaam_model
+            ):
+                unload_gigaam_model()
             if new_config["hotkey"] != old_hotkey or new_config.get("code_hotkey") != old_code_hotkey:
                 self._stop_hotkey_listener()
                 self._start_hotkey_listener()

@@ -1,5 +1,9 @@
 import io
 import logging
+import os
+import tempfile
+import threading
+import wave
 
 from voice2text.deepgram_stream import language_hints
 from voice2text.recorder import SAMPLE_RATE
@@ -37,7 +41,6 @@ def unload_whisper_model():
 def transcribe_whisper(audio_wav, language="ru", model_name="base"):
     try:
         import numpy as np
-        import wave
 
         log.info("Whisper транскрипция (%d байт, язык=%s, модель=%s)", len(audio_wav), language, model_name)
 
@@ -55,6 +58,99 @@ def transcribe_whisper(audio_wav, language="ru", model_name="base"):
         return result
     except Exception as e:
         log.error("Ошибка Whisper транскрипции: %s", e)
+        raise RuntimeError(f"Ошибка транскрипции: {e}") from e
+
+
+# --- GigaAM (Сбер, локально, только русский) ---
+
+GIGAAM_MODELS = ("v4_rnnt", "v4_ctc")
+# GigaAM.transcribe принимает до 30 с, дальше — transcribe_longform с VAD.
+_GIGAAM_SHORT_LIMIT_SEC = 30.0
+
+_gigaam_model = None
+_gigaam_model_name = None
+_gigaam_lock = threading.Lock()
+
+
+def gigaam_available():
+    """True, если пакет gigaam и torch установлены в окружении."""
+    import importlib.util
+
+    return all(importlib.util.find_spec(m) is not None for m in ("gigaam", "torch"))
+
+
+def _get_gigaam_model(model_name):
+    global _gigaam_model, _gigaam_model_name
+    with _gigaam_lock:
+        if _gigaam_model is None or _gigaam_model_name != model_name:
+            _unload_gigaam_locked()
+            import gigaam
+
+            log.info("Загрузка модели GigaAM '%s' (первый раз — скачивание)...", model_name)
+            # fp16 на CPU медленнее и не даёт выигрыша — держим веса в fp32.
+            _gigaam_model = gigaam.load_model(model_name, device="cpu", fp16_encoder=False)
+            _gigaam_model_name = model_name
+            log.info("Модель GigaAM загружена")
+        return _gigaam_model
+
+
+def _unload_gigaam_locked():
+    global _gigaam_model, _gigaam_model_name
+    if _gigaam_model is not None:
+        log.info("Выгрузка модели GigaAM '%s' из памяти", _gigaam_model_name)
+        _gigaam_model = None
+        _gigaam_model_name = None
+        import gc
+
+        gc.collect()
+
+
+def unload_gigaam_model():
+    with _gigaam_lock:
+        _unload_gigaam_locked()
+
+
+def _gigaam_text(result):
+    """Достаёт текст из ответа GigaAM: у двухголовых моделей берём e2e
+    (с пунктуацией и регистром), у остальных — единственный результат."""
+    if isinstance(result, dict):
+        result = result.get("e2e") or result.get("raw") or next(iter(result.values()), None)
+    if result is None:
+        return ""
+    if hasattr(result, "segments"):
+        return " ".join(seg.text.strip() for seg in result.segments if seg.text.strip())
+    return (result.text or "").strip()
+
+
+def transcribe_gigaam(audio_wav, model_name="v4_rnnt"):
+    try:
+        if not gigaam_available():
+            raise RuntimeError(
+                "GigaAM не установлен. Переустановите пакет voice2text "
+                "или выполните scripts/install_gigaam.sh"
+            )
+        with wave.open(io.BytesIO(audio_wav), "rb") as wf:
+            duration = wf.getnframes() / float(wf.getframerate() or 1)
+        log.info("GigaAM транскрипция (%d байт, %.1f с, модель=%s)", len(audio_wav), duration, model_name)
+
+        model = _get_gigaam_model(model_name)
+        # GigaAM читает аудио через ffmpeg только из файла.
+        fd, path = tempfile.mkstemp(prefix="voice2text-", suffix=".wav")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(audio_wav)
+            if duration <= _GIGAAM_SHORT_LIMIT_SEC:
+                result = model.transcribe(path)
+            else:
+                result = model.transcribe_longform(path)
+        finally:
+            os.unlink(path)
+
+        text = _gigaam_text(result)
+        log.info("Транскрипция получена: %d символов", len(text))
+        return text
+    except Exception as e:
+        log.error("Ошибка GigaAM транскрипции: %s", e)
         raise RuntimeError(f"Ошибка транскрипции: {e}") from e
 
 
@@ -234,9 +330,11 @@ def transcribe_deepgram(audio_wav, api_key, language="ru", model="nova-3", langu
 
 def transcribe(audio_wav, language="ru", backend="whisper", api_key="", whisper_model="base",
                gemini_model="gemini-3.8-flash", sanitize_fillers=False, deepgram_model="flux-general-multi",
-               deepgram_language_mode="auto", google_credentials=None):
+               deepgram_language_mode="auto", google_credentials=None, gigaam_model="v4_rnnt"):
     if backend == "whisper":
         return transcribe_whisper(audio_wav, language, whisper_model)
+    elif backend == "gigaam":
+        return transcribe_gigaam(audio_wav, gigaam_model)
     elif backend == "google_stt":
         return transcribe_google_stt(audio_wav, language, google_credentials)
     elif backend == "deepgram":
