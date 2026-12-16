@@ -134,6 +134,7 @@ from voice2text.deepgram_stream import DeepgramStream, is_flux
 from voice2text.transcriber import (
     GIGAAM_MODELS,
     gigaam_available,
+    preload_model,
     transcribe,
     unload_gigaam_model,
     unload_whisper_model,
@@ -1101,11 +1102,20 @@ class App:
         self.qt_app.aboutToQuit.connect(self._stop_hotkey_listener)
         if self.keys.error:
             self.tray.showMessage("Voice2Text", self.keys.error, QSystemTrayIcon.Warning, 5000)
+        self._preload_local_model()
         QTimer.singleShot(2000, lambda: self._start_update_check(silent=True))
         self._update_check_timer = QTimer()
         self._update_check_timer.setInterval(UPDATE_CHECK_INTERVAL_MS)
         self._update_check_timer.timeout.connect(self._periodic_update_check)
         self._update_check_timer.start()
+
+    def _preload_local_model(self):
+        """Локальную модель (Whisper/GigaAM) грузим сразу, а не на первой диктовке."""
+        preload_model(
+            self.config.get("backend", "whisper"),
+            whisper_model=self.config.get("whisper_model", "base"),
+            gigaam_model=self.config.get("gigaam_model", "v4_rnnt"),
+        )
 
     def _tray_icon(self, state):
         variant = self.config.get("tray_icon_mono_variant", "auto")
@@ -1459,6 +1469,10 @@ class App:
 
         def worker():
             try:
+                # Запись уже остановлена — живой текст не нужен, а локальной
+                # модели он только задержал бы итоговое распознавание.
+                if self.state != "recording":
+                    return
                 text = transcribe(wav_bytes, language=language, backend=backend,
                                   api_key=api_key, whisper_model=whisper_model,
                                   gemini_model=gemini_model, sanitize_fillers=False,
@@ -1782,6 +1796,7 @@ class App:
             old_device = self.config.get("audio_device")
             old_backend = self.config.get("backend", "whisper")
             old_gigaam_model = self.config.get("gigaam_model", "v4_rnnt")
+            old_whisper_model = self.config.get("whisper_model", "base")
             self.config = new_config
             save_config(new_config)
             if old_backend == "whisper" and new_config.get("backend") != "whisper":
@@ -1791,6 +1806,12 @@ class App:
                 or new_config.get("gigaam_model") != old_gigaam_model
             ):
                 unload_gigaam_model()
+            if (
+                new_config.get("backend") != old_backend
+                or new_config.get("gigaam_model") != old_gigaam_model
+                or new_config.get("whisper_model") != old_whisper_model
+            ):
+                self._preload_local_model()
             if new_config["hotkey"] != old_hotkey or new_config.get("code_hotkey") != old_code_hotkey:
                 self._stop_hotkey_listener()
                 self._start_hotkey_listener()

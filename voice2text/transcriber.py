@@ -1,3 +1,5 @@
+import collections
+import hashlib
 import io
 import logging
 import os
@@ -12,22 +14,30 @@ log = logging.getLogger(__name__)
 
 _whisper_model = None
 _whisper_model_name = None
+# Модель может загружаться из фонового потока предзагрузки и из диктовки сразу.
+_whisper_lock = threading.Lock()
 
 
 def _get_whisper_model(model_name):
     global _whisper_model, _whisper_model_name
-    if _whisper_model is None or _whisper_model_name != model_name:
-        unload_whisper_model()
-        from faster_whisper import WhisperModel
+    with _whisper_lock:
+        if _whisper_model is None or _whisper_model_name != model_name:
+            _unload_whisper_locked()
+            from faster_whisper import WhisperModel
 
-        log.info("Загрузка модели faster-whisper '%s'...", model_name)
-        _whisper_model = WhisperModel(model_name, device="cpu", compute_type="int8")
-        _whisper_model_name = model_name
-        log.info("Модель загружена")
-    return _whisper_model
+            log.info("Загрузка модели faster-whisper '%s'...", model_name)
+            _whisper_model = WhisperModel(model_name, device="cpu", compute_type="int8")
+            _whisper_model_name = model_name
+            log.info("Модель загружена")
+        return _whisper_model
 
 
 def unload_whisper_model():
+    with _whisper_lock:
+        _unload_whisper_locked()
+
+
+def _unload_whisper_locked():
     global _whisper_model, _whisper_model_name
     if _whisper_model is not None:
         log.info("Выгрузка модели faster-whisper '%s' из памяти", _whisper_model_name)
@@ -70,6 +80,15 @@ _GIGAAM_SHORT_LIMIT_SEC = 30.0
 _gigaam_model = None
 _gigaam_model_name = None
 _gigaam_lock = threading.Lock()
+# Живой текст и итог после остановки не должны считаться одновременно:
+# вдвоём они делят процессор, и итог ждёт дольше, чем по очереди.
+_gigaam_infer_lock = threading.Lock()
+_gigaam_vad = None
+# Тексты уже распознанных кусков длинной записи (ключ — хеш звука): живой
+# текст каждые пару секунд пересчитывает запись целиком, а закончившиеся
+# куски не меняются, поэтому итог досчитывает только последний.
+_gigaam_segment_cache = collections.OrderedDict()
+_GIGAAM_SEGMENT_CACHE_SIZE = 64
 
 
 def gigaam_available():
@@ -95,7 +114,9 @@ def _get_gigaam_model(model_name):
 
 
 def _unload_gigaam_locked():
-    global _gigaam_model, _gigaam_model_name
+    global _gigaam_model, _gigaam_model_name, _gigaam_vad
+    _gigaam_vad = None
+    _gigaam_segment_cache.clear()
     if _gigaam_model is not None:
         log.info("Выгрузка модели GigaAM '%s' из памяти", _gigaam_model_name)
         _gigaam_model = None
@@ -122,6 +143,91 @@ def _gigaam_text(result):
     return (result.text or "").strip()
 
 
+def _write_temp_wav(data):
+    fd, path = tempfile.mkstemp(prefix="voice2text-", suffix=".wav")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return path
+
+
+def _get_gigaam_vad(model):
+    global _gigaam_vad
+    if _gigaam_vad is None:
+        from gigaam.vad_utils import get_vad_model
+
+        _gigaam_vad = get_vad_model(model._device)
+    return _gigaam_vad
+
+
+def _gigaam_longform_text(model, model_name, path):
+    """Как transcribe_longform: режет запись по паузам (VAD) на куски до 30 с,
+    но каждый кусок распознаёт отдельно и запоминает его текст."""
+    import numpy as np
+    import soundfile as sf
+    from gigaam.preprocess import SAMPLE_RATE as GIGAAM_RATE
+    from gigaam.vad_utils import segment_audio_file
+
+    vad = _get_gigaam_vad(model)
+    segments, _ = segment_audio_file(
+        path, GIGAAM_RATE, device=model._device,
+        vad=lambda audio: vad.speech_probs(audio).numpy(),
+    )
+    texts = []
+    reused = 0
+    for seg in segments:
+        samples = np.ascontiguousarray(seg.detach().cpu().numpy(), dtype=np.float32)
+        key = (model_name, hashlib.sha1(samples.tobytes()).hexdigest())
+        text = _gigaam_segment_cache.get(key)
+        if text is None:
+            seg_path = _write_temp_wav(b"")
+            try:
+                sf.write(seg_path, samples, GIGAAM_RATE, subtype="PCM_16", format="WAV")
+                text = _gigaam_text(model.transcribe(seg_path))
+            finally:
+                os.unlink(seg_path)
+            _gigaam_segment_cache[key] = text
+            while len(_gigaam_segment_cache) > _GIGAAM_SEGMENT_CACHE_SIZE:
+                _gigaam_segment_cache.popitem(last=False)
+        else:
+            _gigaam_segment_cache.move_to_end(key)
+            reused += 1
+        if text:
+            texts.append(text)
+    log.debug("GigaAM: кусков %d, из них готовых %d", len(segments), reused)
+    return " ".join(texts)
+
+
+def preload_model(backend, whisper_model="base", gigaam_model="v4_rnnt"):
+    """Загружает локальную модель в фоне, чтобы первая диктовка не ждала.
+    Ничего не скачивает: модель должна быть уже загружена на диск."""
+    from voice2text.models import is_downloaded
+
+    if backend == "gigaam":
+        if not gigaam_available() or not is_downloaded("gigaam", gigaam_model):
+            return None
+        def load():
+            model = _get_gigaam_model(gigaam_model)
+            with _gigaam_infer_lock:
+                _get_gigaam_vad(model)
+    elif backend == "whisper":
+        if not is_downloaded("whisper", whisper_model):
+            return None
+        def load():
+            _get_whisper_model(whisper_model)
+    else:
+        return None
+
+    def worker():
+        try:
+            load()
+        except Exception as e:
+            log.warning("Предзагрузка модели %s не удалась: %s", backend, e)
+
+    t = threading.Thread(target=worker, daemon=True, name="model-preload")
+    t.start()
+    return t
+
+
 def transcribe_gigaam(audio_wav, model_name="v4_rnnt"):
     try:
         if not gigaam_available():
@@ -134,19 +240,17 @@ def transcribe_gigaam(audio_wav, model_name="v4_rnnt"):
         log.info("GigaAM транскрипция (%d байт, %.1f с, модель=%s)", len(audio_wav), duration, model_name)
 
         model = _get_gigaam_model(model_name)
-        # GigaAM читает аудио через ffmpeg только из файла.
-        fd, path = tempfile.mkstemp(prefix="voice2text-", suffix=".wav")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(audio_wav)
-            if duration <= _GIGAAM_SHORT_LIMIT_SEC:
-                result = model.transcribe(path)
-            else:
-                result = model.transcribe_longform(path)
-        finally:
-            os.unlink(path)
+        with _gigaam_infer_lock:
+            # GigaAM читает аудио через ffmpeg только из файла.
+            path = _write_temp_wav(audio_wav)
+            try:
+                if duration <= _GIGAAM_SHORT_LIMIT_SEC:
+                    text = _gigaam_text(model.transcribe(path))
+                else:
+                    text = _gigaam_longform_text(model, model_name, path)
+            finally:
+                os.unlink(path)
 
-        text = _gigaam_text(result)
         log.info("Транскрипция получена: %d символов", len(text))
         return text
     except Exception as e:
