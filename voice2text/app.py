@@ -138,6 +138,7 @@ def _list_pulse_sources():
 from voice2text.deepgram_stream import DeepgramStream, is_flux
 from voice2text.transcriber import (
     GIGAAM_MODELS,
+    TranscriptionCancelled,
     gigaam_available,
     parakeet_available,
     preload_model,
@@ -1049,6 +1050,7 @@ class App:
         self.overlay.set_shape(self.config.get("overlay_shape", "circle"))
         self.overlay.set_glass_opacity(self.config.get("overlay_glass_opacity", 30))
         self._partial_in_progress = False
+        self._partial_cancel = None
         self._record_start_time = None
         self._dg_stream = None
         self._level_timer = QTimer()
@@ -1321,6 +1323,9 @@ class App:
         elif self.state == "recording":
             self._level_timer.stop()
             self._live_timer.stop()
+            # Живой текст уже не нужен: не даём ему доигрывать и задерживать итог.
+            if self._partial_cancel is not None:
+                self._partial_cancel.set()
             audio_data = self.recorder.stop()
             dg_stream, self._dg_stream = self._dg_stream, None
             self.state = "transcribing"
@@ -1450,6 +1455,8 @@ class App:
         self.tray.setToolTip("Voice2Text — Готов")
         self._level_timer.stop()
         self._live_timer.stop()
+        if self._partial_cancel is not None:
+            self._partial_cancel.set()
         if self._dg_stream is not None:
             self._dg_stream.cancel()
             self._dg_stream = None
@@ -1481,6 +1488,8 @@ class App:
         if len(wav_bytes) <= 44:
             return
         self._partial_in_progress = True
+        cancel = threading.Event()
+        self._partial_cancel = cancel
 
         language = self.config["language"]
         backend = self.config.get("backend", "whisper")
@@ -1503,11 +1512,17 @@ class App:
                                   deepgram_model=deepgram_model,
                                   deepgram_language_mode=deepgram_language_mode,
                                   google_credentials=google_credentials,
-                                  gigaam_model=self.config.get("gigaam_model", "v4_rnnt"))
-                self.signals.partial_transcription_ready.emit(text)
+                                  gigaam_model=self.config.get("gigaam_model", "v4_rnnt"),
+                                  cancel=cancel)
+                if not cancel.is_set():
+                    self.signals.partial_transcription_ready.emit(text)
+            except TranscriptionCancelled:
+                log.debug("Частичная транскрипция отменена")
             except Exception as e:
                 log.debug("Частичная транскрипция не удалась: %s", e)
             finally:
+                if self._partial_cancel is cancel:
+                    self._partial_cancel = None
                 self._partial_in_progress = False
 
         threading.Thread(target=worker, daemon=True).start()

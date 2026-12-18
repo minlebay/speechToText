@@ -12,6 +12,11 @@ from voice2text.recorder import SAMPLE_RATE
 
 log = logging.getLogger(__name__)
 
+
+class TranscriptionCancelled(Exception):
+    """Живая транскрипция больше не нужна: запись остановлена."""
+
+
 _whisper_model = None
 _whisper_model_name = None
 # Модель может загружаться из фонового потока предзагрузки и из диктовки сразу.
@@ -76,6 +81,11 @@ def transcribe_whisper(audio_wav, language="ru", model_name="base"):
 GIGAAM_MODELS = ("v4_rnnt", "v4_ctc")
 # GigaAM.transcribe принимает до 30 с, дальше — transcribe_longform с VAD.
 _GIGAAM_SHORT_LIMIT_SEC = 30.0
+# Короткие записи (8–30 с) тоже режем на куски, чтобы живой текст и итог
+# переиспользовали уже распознанное и после остановки досчитывался хвост.
+_GIGAAM_CHUNK_MAX_SEC = 8.0
+_GIGAAM_CHUNK_MIN_SEC = 4.0
+_GIGAAM_FRAME_SEC = 0.1
 
 _gigaam_model = None
 _gigaam_model_name = None
@@ -150,6 +160,30 @@ def _write_temp_wav(data):
     return path
 
 
+def _split_chunks(audio, sample_rate, max_sec, min_sec, frame_sec):
+    """Режет звук на куски до max_sec по самой тихой рамке между min_sec и
+    max_sec. Граница зависит только от звука до неё, поэтому при дописывании
+    записи ранние куски не меняются и их текст берётся из кэша."""
+    max_len = int(max_sec * sample_rate)
+    min_len = int(min_sec * sample_rate)
+    frame = int(frame_sec * sample_rate)
+    chunks = []
+    start = 0
+    while len(audio) - start > max_len:
+        window = audio[start + min_len:start + max_len]
+        n_frames = len(window) // frame
+        if n_frames <= 0:
+            cut = start + max_len
+        else:
+            frames = window[: n_frames * frame].reshape(-1, frame)
+            quietest = int((frames.astype("float64") ** 2).mean(axis=1).argmin())
+            cut = start + min_len + quietest * frame + frame // 2
+        chunks.append(audio[start:cut])
+        start = cut
+    chunks.append(audio[start:])
+    return chunks
+
+
 def _get_gigaam_vad(model):
     global _gigaam_vad
     if _gigaam_vad is None:
@@ -159,11 +193,41 @@ def _get_gigaam_vad(model):
     return _gigaam_vad
 
 
-def _gigaam_longform_text(model, model_name, path):
+def _gigaam_cached_text(model, model_name, samples, sample_rate, cancel=None):
+    """Распознаёт кусок GigaAM, запоминая результат по содержимому звука."""
+    import numpy as np
+    import soundfile as sf
+
+    samples = np.ascontiguousarray(samples)
+    key = (
+        model_name,
+        int(sample_rate),
+        str(samples.dtype),
+        hashlib.sha1(samples.tobytes()).hexdigest(),
+    )
+    text = _gigaam_segment_cache.get(key)
+    if text is not None:
+        _gigaam_segment_cache.move_to_end(key)
+        return text, True
+    if cancel is not None and cancel.is_set():
+        raise TranscriptionCancelled
+
+    seg_path = _write_temp_wav(b"")
+    try:
+        sf.write(seg_path, samples, sample_rate, subtype="PCM_16", format="WAV")
+        text = _gigaam_text(model.transcribe(seg_path))
+    finally:
+        os.unlink(seg_path)
+    _gigaam_segment_cache[key] = text
+    while len(_gigaam_segment_cache) > _GIGAAM_SEGMENT_CACHE_SIZE:
+        _gigaam_segment_cache.popitem(last=False)
+    return text, False
+
+
+def _gigaam_longform_text(model, model_name, path, cancel=None):
     """Как transcribe_longform: режет запись по паузам (VAD) на куски до 30 с,
     но каждый кусок распознаёт отдельно и запоминает его текст."""
     import numpy as np
-    import soundfile as sf
     from gigaam.preprocess import SAMPLE_RATE as GIGAAM_RATE
     from gigaam.vad_utils import segment_audio_file
 
@@ -175,25 +239,47 @@ def _gigaam_longform_text(model, model_name, path):
     texts = []
     reused = 0
     for seg in segments:
+        if cancel is not None and cancel.is_set():
+            raise TranscriptionCancelled
         samples = np.ascontiguousarray(seg.detach().cpu().numpy(), dtype=np.float32)
-        key = (model_name, hashlib.sha1(samples.tobytes()).hexdigest())
-        text = _gigaam_segment_cache.get(key)
-        if text is None:
-            seg_path = _write_temp_wav(b"")
-            try:
-                sf.write(seg_path, samples, GIGAAM_RATE, subtype="PCM_16", format="WAV")
-                text = _gigaam_text(model.transcribe(seg_path))
-            finally:
-                os.unlink(seg_path)
-            _gigaam_segment_cache[key] = text
-            while len(_gigaam_segment_cache) > _GIGAAM_SEGMENT_CACHE_SIZE:
-                _gigaam_segment_cache.popitem(last=False)
-        else:
-            _gigaam_segment_cache.move_to_end(key)
-            reused += 1
+        text, cached = _gigaam_cached_text(
+            model, model_name, samples, GIGAAM_RATE, cancel=cancel
+        )
+        reused += int(cached)
+        if cancel is not None and cancel.is_set():
+            raise TranscriptionCancelled
         if text:
             texts.append(text)
     log.debug("GigaAM: кусков %d, из них готовых %d", len(segments), reused)
+    return " ".join(texts)
+
+
+def _gigaam_chunks(audio, sample_rate=SAMPLE_RATE):
+    return _split_chunks(
+        audio,
+        sample_rate,
+        _GIGAAM_CHUNK_MAX_SEC,
+        _GIGAAM_CHUNK_MIN_SEC,
+        _GIGAAM_FRAME_SEC,
+    )
+
+
+def _gigaam_chunked_text(model, model_name, audio, sample_rate, cancel=None):
+    chunks = _gigaam_chunks(audio, sample_rate)
+    texts = []
+    reused = 0
+    for chunk in chunks:
+        if cancel is not None and cancel.is_set():
+            raise TranscriptionCancelled
+        text, cached = _gigaam_cached_text(
+            model, model_name, chunk, sample_rate, cancel=cancel
+        )
+        reused += int(cached)
+        if cancel is not None and cancel.is_set():
+            raise TranscriptionCancelled
+        if text:
+            texts.append(text)
+    log.debug("GigaAM: кусков %d, из них готовых %d", len(chunks), reused)
     return " ".join(texts)
 
 
@@ -253,28 +339,23 @@ def _parakeet_chunks(audio, sample_rate=SAMPLE_RATE):
     """Режет звук на куски до 30 с по самой тихой 0,1-секундной рамке между
     20-й и 30-й секундой куска. Граница зависит только от звука до неё,
     поэтому при дописывании записи ранние куски не меняются."""
-    max_len = int(_PARAKEET_CHUNK_MAX_SEC * sample_rate)
-    min_len = int(_PARAKEET_CHUNK_MIN_SEC * sample_rate)
-    frame = int(_PARAKEET_FRAME_SEC * sample_rate)
-    chunks = []
-    start = 0
-    while len(audio) - start > max_len:
-        window = audio[start + min_len:start + max_len]
-        frames = window[: len(window) // frame * frame].reshape(-1, frame)
-        quietest = int((frames.astype("float64") ** 2).mean(axis=1).argmin())
-        cut = start + min_len + quietest * frame + frame // 2
-        chunks.append(audio[start:cut])
-        start = cut
-    chunks.append(audio[start:])
-    return chunks
+    return _split_chunks(
+        audio,
+        sample_rate,
+        _PARAKEET_CHUNK_MAX_SEC,
+        _PARAKEET_CHUNK_MIN_SEC,
+        _PARAKEET_FRAME_SEC,
+    )
 
 
-def transcribe_parakeet(audio_wav):
+def transcribe_parakeet(audio_wav, cancel=None):
     try:
         import numpy as np
 
         from voice2text.models import PARAKEET_MODEL, is_downloaded
 
+        if cancel is not None and cancel.is_set():
+            raise TranscriptionCancelled
         if not parakeet_available():
             raise RuntimeError("onnx-asr не установлен. Переустановите пакет voice2text")
         if not is_downloaded("parakeet", PARAKEET_MODEL):
@@ -291,6 +372,8 @@ def transcribe_parakeet(audio_wav):
         with _parakeet_infer_lock:
             chunks = _parakeet_chunks(audio, rate)
             for chunk in chunks:
+                if cancel is not None and cancel.is_set():
+                    raise TranscriptionCancelled
                 key = hashlib.sha1(chunk.tobytes()).hexdigest()
                 text = _parakeet_chunk_cache.get(key)
                 if text is None:
@@ -302,6 +385,8 @@ def transcribe_parakeet(audio_wav):
                 else:
                     _parakeet_chunk_cache.move_to_end(key)
                     reused += 1
+                if cancel is not None and cancel.is_set():
+                    raise TranscriptionCancelled
                 if text:
                     texts.append(text)
         log.debug("Parakeet: кусков %d, из них готовых %d", len(chunks), reused)
@@ -309,6 +394,8 @@ def transcribe_parakeet(audio_wav):
         result = " ".join(texts)
         log.info("Транскрипция получена: %d символов", len(result))
         return result
+    except TranscriptionCancelled:
+        raise
     except Exception as e:
         log.error("Ошибка Parakeet транскрипции: %s", e)
         raise RuntimeError(f"Ошибка транскрипции: {e}") from e
@@ -352,31 +439,57 @@ def preload_model(backend, whisper_model="base", gigaam_model="v4_rnnt"):
     return t
 
 
-def transcribe_gigaam(audio_wav, model_name="v4_rnnt"):
+def transcribe_gigaam(audio_wav, model_name="v4_rnnt", cancel=None):
     try:
+        import numpy as np
+
+        if cancel is not None and cancel.is_set():
+            raise TranscriptionCancelled
         if not gigaam_available():
             raise RuntimeError(
                 "GigaAM не установлен. Переустановите пакет voice2text "
                 "или выполните scripts/install_gigaam.sh"
             )
         with wave.open(io.BytesIO(audio_wav), "rb") as wf:
-            duration = wf.getnframes() / float(wf.getframerate() or 1)
+            rate = wf.getframerate()
+            duration = wf.getnframes() / float(rate or 1)
+            if wf.getnchannels() == 1 and wf.getsampwidth() == 2:
+                audio = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+            else:
+                audio = None
         log.info("GigaAM транскрипция (%d байт, %.1f с, модель=%s)", len(audio_wav), duration, model_name)
 
         model = _get_gigaam_model(model_name)
         with _gigaam_infer_lock:
-            # GigaAM читает аудио через ffmpeg только из файла.
-            path = _write_temp_wav(audio_wav)
-            try:
-                if duration <= _GIGAAM_SHORT_LIMIT_SEC:
-                    text = _gigaam_text(model.transcribe(path))
-                else:
-                    text = _gigaam_longform_text(model, model_name, path)
-            finally:
-                os.unlink(path)
+            if (
+                duration > _GIGAAM_CHUNK_MAX_SEC
+                and duration <= _GIGAAM_SHORT_LIMIT_SEC
+                and audio is not None
+            ):
+                text = _gigaam_chunked_text(
+                    model, model_name, audio, rate, cancel=cancel
+                )
+            else:
+                # GigaAM читает аудио через ffmpeg только из файла.
+                path = _write_temp_wav(audio_wav)
+                try:
+                    if duration <= _GIGAAM_SHORT_LIMIT_SEC:
+                        if cancel is not None and cancel.is_set():
+                            raise TranscriptionCancelled
+                        text = _gigaam_text(model.transcribe(path))
+                        if cancel is not None and cancel.is_set():
+                            raise TranscriptionCancelled
+                    else:
+                        text = _gigaam_longform_text(
+                            model, model_name, path, cancel=cancel
+                        )
+                finally:
+                    os.unlink(path)
 
         log.info("Транскрипция получена: %d символов", len(text))
         return text
+    except TranscriptionCancelled:
+        raise
     except Exception as e:
         log.error("Ошибка GigaAM транскрипции: %s", e)
         raise RuntimeError(f"Ошибка транскрипции: {e}") from e
@@ -558,13 +671,16 @@ def transcribe_deepgram(audio_wav, api_key, language="ru", model="nova-3", langu
 
 def transcribe(audio_wav, language="ru", backend="whisper", api_key="", whisper_model="base",
                gemini_model="gemini-3.8-flash", sanitize_fillers=False, deepgram_model="flux-general-multi",
-               deepgram_language_mode="auto", google_credentials=None, gigaam_model="v4_rnnt"):
+               deepgram_language_mode="auto", google_credentials=None, gigaam_model="v4_rnnt",
+               cancel=None):
+    if cancel is not None and cancel.is_set():
+        raise TranscriptionCancelled
     if backend == "whisper":
         return transcribe_whisper(audio_wav, language, whisper_model)
     elif backend == "gigaam":
-        return transcribe_gigaam(audio_wav, gigaam_model)
+        return transcribe_gigaam(audio_wav, gigaam_model, cancel=cancel)
     elif backend == "parakeet":
-        return transcribe_parakeet(audio_wav)
+        return transcribe_parakeet(audio_wav, cancel=cancel)
     elif backend == "google_stt":
         return transcribe_google_stt(audio_wav, language, google_credentials)
     elif backend == "deepgram":
