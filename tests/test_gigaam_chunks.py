@@ -1,5 +1,9 @@
 import hashlib
 import io
+import os
+import sys
+import tempfile
+import types
 import wave
 
 import numpy as np
@@ -122,3 +126,84 @@ def test_gigaam_uses_stable_chunks_for_over_30s(monkeypatch):
 
     assert transcriber.transcribe_gigaam(buf.getvalue(), model_name="v4_rnnt") == "распознано"
     assert called == {"samples": len(audio), "rate": RATE}
+
+
+def test_gigaam_short_audio_also_goes_through_vad_chunks(monkeypatch):
+    audio = _speech_with_pauses(3)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(RATE)
+        wf.writeframes(audio.tobytes())
+
+    called = {}
+
+    def fake_chunked_text(model, model_name, samples, sample_rate, cancel=None):
+        called["samples"] = len(samples)
+        called["rate"] = sample_rate
+        return ""
+
+    monkeypatch.setattr(transcriber, "gigaam_available", lambda: True)
+    monkeypatch.setattr(transcriber, "_get_gigaam_model", lambda model_name: object())
+    monkeypatch.setattr(transcriber, "_gigaam_chunked_text", fake_chunked_text)
+
+    assert transcriber.transcribe_gigaam(buf.getvalue(), model_name="v4_rnnt") == ""
+    assert called == {"samples": len(audio), "rate": RATE}
+
+
+def test_gigaam_trimmed_skips_silence(monkeypatch):
+    transcriber._gigaam_segment_cache.clear()
+    transcribed = []
+
+    class FakeModel:
+        def transcribe(self, path):
+            transcribed.append(path)
+            return types.SimpleNamespace(text="Okay.")
+
+    monkeypatch.setattr(transcriber, "_gigaam_vad_trim", lambda model, path: None)
+
+    text, cached = transcriber._gigaam_cached_text(
+        FakeModel(), "v4_rnnt", np.zeros(RATE, dtype=np.int16), RATE
+    )
+    assert text == ""
+    assert cached is False
+    assert transcribed == []
+
+
+def test_gigaam_trimmed_uses_vad_result(monkeypatch):
+    transcriber._gigaam_segment_cache.clear()
+    writes = []
+
+    class FakeTrimmed:
+        def numpy(self):
+            return np.zeros(1600, dtype=np.float32)
+
+    class FakeModel:
+        def transcribe(self, path):
+            return types.SimpleNamespace(text="привет")
+
+    fake_gigaam = types.ModuleType("gigaam")
+    fake_preprocess = types.ModuleType("gigaam.preprocess")
+    fake_preprocess.SAMPLE_RATE = 16000
+    fake_soundfile = types.SimpleNamespace(
+        write=lambda path, data, rate, subtype=None, format=None: writes.append(rate)
+    )
+    monkeypatch.setitem(sys.modules, "gigaam", fake_gigaam)
+    monkeypatch.setitem(sys.modules, "gigaam.preprocess", fake_preprocess)
+    monkeypatch.setitem(sys.modules, "soundfile", fake_soundfile)
+    monkeypatch.setattr(
+        transcriber, "_gigaam_vad_trim", lambda model, path: FakeTrimmed()
+    )
+
+    fd, path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    try:
+        text, cached = transcriber._gigaam_cached_text(
+            FakeModel(), "v4_rnnt", np.ones(RATE * 3, dtype=np.int16), RATE * 3
+        )
+    finally:
+        os.unlink(path)
+    assert text == "привет"
+    assert cached is False
+    assert writes == [RATE * 3, 16000]

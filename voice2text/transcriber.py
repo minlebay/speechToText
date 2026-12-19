@@ -88,6 +88,8 @@ _GIGAAM_SHORT_LIMIT_SEC = 30.0
 _GIGAAM_CHUNK_MAX_SEC = 8.0
 _GIGAAM_CHUNK_MIN_SEC = 4.0
 _GIGAAM_FRAME_SEC = 0.1
+# Запас речи по краям при обрезке тишины по VAD.
+_GIGAAM_VAD_PAD_SEC = 0.2
 
 _gigaam_model = None
 _gigaam_model_name = None
@@ -195,6 +197,38 @@ def _get_gigaam_vad(model):
     return _gigaam_vad
 
 
+def _gigaam_vad_trim(model, path):
+    """Оставляет только речь с запасом по краям, без ведущей и хвостовой
+    тишины: на тишине и шуме GigaAM иначе галлюцинирует вроде «Okay.».
+    Возвращает сэмплы 16 кГц или None, если речи нет."""
+    from gigaam.preprocess import SAMPLE_RATE as GIGAAM_RATE, load_audio
+    from gigaam.vad_utils import speech_timestamps
+
+    audio = load_audio(path)
+    vad = _get_gigaam_vad(model)
+    probs = vad.speech_probs(audio).numpy()
+    duration = audio.numel() / GIGAAM_RATE
+    segments = speech_timestamps(probs, vad.step_sec, duration)
+    if not segments:
+        return None
+    start = max(0.0, segments[0][0] - _GIGAAM_VAD_PAD_SEC)
+    end = min(duration, segments[-1][1] + _GIGAAM_VAD_PAD_SEC)
+    trimmed = audio[int(round(start * GIGAAM_RATE)):int(round(end * GIGAAM_RATE))]
+    return trimmed if trimmed.numel() else None
+
+
+def _gigaam_transcribe_trimmed(model, path):
+    """Распознаёт WAV через GigaAM, обрезав тишину по краям по VAD."""
+    trimmed = _gigaam_vad_trim(model, path)
+    if trimmed is None:
+        return ""
+    import soundfile as sf
+    from gigaam.preprocess import SAMPLE_RATE as GIGAAM_RATE
+
+    sf.write(path, trimmed.numpy(), GIGAAM_RATE, subtype="PCM_16", format="WAV")
+    return _gigaam_text(model.transcribe(path))
+
+
 def _gigaam_cached_text(model, model_name, samples, sample_rate, cancel=None):
     """Распознаёт кусок GigaAM, запоминая результат по содержимому звука."""
     import numpy as np
@@ -217,7 +251,7 @@ def _gigaam_cached_text(model, model_name, samples, sample_rate, cancel=None):
     seg_path = _write_temp_wav(b"")
     try:
         sf.write(seg_path, samples, sample_rate, subtype="PCM_16", format="WAV")
-        text = _gigaam_text(model.transcribe(seg_path))
+        text = _gigaam_transcribe_trimmed(model, seg_path)
     finally:
         os.unlink(seg_path)
     _gigaam_segment_cache[key] = text
@@ -463,7 +497,7 @@ def transcribe_gigaam(audio_wav, model_name="v4_rnnt", cancel=None):
 
         model = _get_gigaam_model(model_name)
         with _gigaam_infer_lock:
-            if duration > _GIGAAM_CHUNK_MAX_SEC and audio is not None:
+            if audio is not None:
                 text = _gigaam_chunked_text(
                     model, model_name, audio, rate, cancel=cancel
                 )
@@ -475,7 +509,7 @@ def transcribe_gigaam(audio_wav, model_name="v4_rnnt", cancel=None):
                     if duration <= _GIGAAM_SHORT_LIMIT_SEC:
                         if cancel is not None and cancel.is_set():
                             raise TranscriptionCancelled
-                        text = _gigaam_text(model.transcribe(path))
+                        text = _gigaam_transcribe_trimmed(model, path)
                         if cancel is not None and cancel.is_set():
                             raise TranscriptionCancelled
                     else:
