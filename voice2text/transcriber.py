@@ -79,10 +79,12 @@ def transcribe_whisper(audio_wav, language="ru", model_name="base"):
 # --- GigaAM (Сбер, локально, только русский) ---
 
 GIGAAM_MODELS = ("v4_rnnt", "v4_ctc")
-# GigaAM.transcribe принимает до 30 с, дальше — transcribe_longform с VAD.
+# GigaAM.transcribe принимает до 30 с, дальше — резервный transcribe_longform с VAD.
 _GIGAAM_SHORT_LIMIT_SEC = 30.0
-# Короткие записи (8–30 с) тоже режем на куски, чтобы живой текст и итог
-# переиспользовали уже распознанное и после остановки досчитывался хвост.
+# Записи длиннее 8 с режем на куски по самым тихим рамкам. Границы зависят
+# только от уже записанного звука, поэтому живой текст и итог переиспользуют
+# готовые куски, а после остановки досчитывается только незавершённый
+# хвостовой кусок — в том числе для длинных записей (больше 30 с).
 _GIGAAM_CHUNK_MAX_SEC = 8.0
 _GIGAAM_CHUNK_MIN_SEC = 4.0
 _GIGAAM_FRAME_SEC = 0.1
@@ -461,15 +463,12 @@ def transcribe_gigaam(audio_wav, model_name="v4_rnnt", cancel=None):
 
         model = _get_gigaam_model(model_name)
         with _gigaam_infer_lock:
-            if (
-                duration > _GIGAAM_CHUNK_MAX_SEC
-                and duration <= _GIGAAM_SHORT_LIMIT_SEC
-                and audio is not None
-            ):
+            if duration > _GIGAAM_CHUNK_MAX_SEC and audio is not None:
                 text = _gigaam_chunked_text(
                     model, model_name, audio, rate, cancel=cancel
                 )
             else:
+                # Резервный путь для нестандартного WAV (не mono s16le):
                 # GigaAM читает аудио через ffmpeg только из файла.
                 path = _write_temp_wav(audio_wav)
                 try:
