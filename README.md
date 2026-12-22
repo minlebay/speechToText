@@ -23,7 +23,14 @@
 
 ## Требования
 
-- Linux: X11 (KDE/GNOME) или Wayland (KDE Plasma)
+### Windows
+
+Windows 10/11, 64 бита. Python и другие программы для работы не нужны, только для
+[сборки из исходников](#установка-в-windows).
+
+### Linux
+
+- X11 (KDE/GNOME) или Wayland (KDE Plasma)
 - Python 3.10+
 - Системные пакеты:
 
@@ -35,7 +42,7 @@ sudo apt install xdotool xclip wl-clipboard portaudio19-dev python3-venv
 установлен по умолчанию). В окружениях без KWallet используется Secret Service
 (`secret-tool` из пакета `libsecret-tools`).
 
-### Wayland
+#### Wayland
 
 Под Wayland xdotool/xclip и перехват клавиш через pynput видят только X11-окна,
 поэтому приложение переключается на другие механизмы:
@@ -53,6 +60,8 @@ sudo apt install xdotool xclip wl-clipboard portaudio19-dev python3-venv
   можно поставить в нужное место поверх окон, не забирая фокус, и получить блюр KWin.
 
 ## Установка
+
+### Установка в Linux
 
 Приложение устанавливается из `.deb`-пакета: готовые пакеты публикуются в
 [GitHub Releases](https://github.com/minlebay/speechToText/releases), а собрать
@@ -74,13 +83,15 @@ sudo apt install ./voice2text_<версия>_amd64.deb
 переустанавливаются только если сменилась версия системного Python или
 изменился `requirements.txt`.
 
-### Windows
+### Установка в Windows
 
-Windows 10/11, 64 бита. Готовая сборка — каталог `Voice2Text`, установка не нужна:
-запустите `Voice2Text.exe`, приложение появится в трее. Файлы рядом с `.exe` нужны
-для работы, переносите каталог целиком.
+Windows-версия — это каталог `Voice2Text` с программой `Voice2Text.exe`. Установщик не
+нужен: запустите `.exe`, и приложение появится в трее. Файлы рядом с ним нужны для
+работы, поэтому переносите каталог целиком. Файл не подписан, поэтому SmartScreen может
+предупредить о неизвестном издателе: «Подробнее» → «Выполнить в любом случае».
 
-Собрать из исходников (нужен Python 3.10–3.13, 64 бита):
+В GitHub Releases пока публикуются только пакеты для Linux, поэтому Windows-версию нужно
+собрать. Понадобится Python 3.10–3.13 (64 бита):
 
 ```bat
 py -3.12 scripts\build_windows.py
@@ -99,6 +110,9 @@ py -3.12 scripts\build_windows.py
   `voice2text_<версия>_windows_amd64.zip`, и открывает страницу загрузки.
 
 ## Обновление
+
+В Windows приложение только открывает страницу загрузки, см.
+[отличия от Linux](#установка-в-windows). Остальное в этом разделе относится к Linux.
 
 Приложение само проверяет GitHub Releases при запуске, затем каждые 30 минут,
 а также по команде **Правый клик по значку в трее → Проверить обновление**.
@@ -128,9 +142,13 @@ GitHub Actions (`.github/workflows/release.yml`) соберёт `.deb`, поло
 
 ## Запуск
 
+В Linux:
+
 ```bash
 voice2text
 ```
+
+В Windows — `Voice2Text.exe`.
 
 ## Настройка движков
 
@@ -203,7 +221,8 @@ Parakeet чуть медленнее, зато понимает английск
 поле можно только заменить новым значением или удалить ключ.
 
 Если KWallet в системе недоступен (например, в GNOME), приложение использует
-Secret Service через `secret-tool`; на KDE всё хранится в KWallet.
+Secret Service через `secret-tool`; на KDE всё хранится в KWallet. В Windows ключи
+шифруются средствами системы (DPAPI) и лежат в `%APPDATA%\Voice2Text\secrets`.
 
 ### Gemini
 
@@ -216,7 +235,7 @@ Secret Service через `secret-tool`; на KDE всё хранится в KWa
 2. Включите Cloud Speech-to-Text API
 3. Создайте сервисный аккаунт и скачайте JSON-ключ
 4. В «Настройки → API-ключи» укажите путь к JSON-файлу в поле
-   **Google сервисный аккаунт** (файл будет прочитан и сохранён в KWallet)
+   **Google сервисный аккаунт** (файл будет прочитан и сохранён в хранилище ключей)
 
 ### Deepgram
 
@@ -250,7 +269,7 @@ Secret Service через `secret-tool`; на KDE всё хранится в KWa
 
 ## Использование
 
-1. Запустите `voice2text` — в трее появится значок микрофона
+1. Запустите `voice2text` (в Windows — `Voice2Text.exe`) — в трее появится значок микрофона
 2. Нажмите горячую клавишу (по умолчанию `Ctrl+Shift+H`) — начнётся запись (красный значок)
 3. Нажмите горячую клавишу ещё раз — запись остановится, начнётся транскрипция (фиолетовый значок)
 4. Текст будет вставлен в активное окно (или скопирован в буфер обмена)
@@ -280,7 +299,7 @@ Secret Service через `secret-tool`; на KDE всё хранится в KWa
 - **Горячая клавиша** — комбинация клавиш (формат pynput, например `<ctrl>+<alt>+h`)
 - **Горячая клавиша (режим кода)** — отдельная комбинация для генерации кода через Gemini
 - **Режим вывода** — `paste` (вставка через Ctrl+V) или `clipboard` (только буфер обмена)
-- **Не показывать уведомления KDE** — скрывает всплывающие уведомления о начале записи
+- **Не показывать уведомления KDE** (в Windows — «уведомления Windows») — скрывает всплывающие уведомления о начале записи
   и готовом тексте (предупреждения и ошибки остаются)
 - **Устройство записи** — конкретный микрофон или системное по умолчанию
 - **Движок** — `whisper`, `gigaam`, `parakeet`, `gemini`, `google_stt` или `deepgram`
@@ -305,9 +324,11 @@ Secret Service через `secret-tool`; на KDE всё хранится в KWa
 - **Монохромная иконка** в трее и её цвет
 
 **Вкладка «API-ключи»** — Gemini, Deepgram и JSON сервисного аккаунта Google
-(хранятся в KWallet, сохранённые значения не отображаются).
+(хранятся в KWallet или в зашифрованном виде в профиле Windows, сохранённые значения не отображаются).
 
 ## Файлы
+
+Linux:
 
 | Путь | Описание |
 |------|----------|
@@ -317,15 +338,26 @@ Secret Service через `secret-tool`; на KDE всё хранится в KWa
 | `~/.config/voice2text/voice2text.log` | Лог-файл |
 | `~/.cache/voice2text/updates/` | Скачанные пакеты обновлений |
 
+Windows:
+
+| Путь | Описание |
+|------|----------|
+| `%APPDATA%\Voice2Text\config.json` | Настройки |
+| `%APPDATA%\Voice2Text\voice2text.log` | Лог-файл |
+| `%APPDATA%\Voice2Text\secrets\` | Зашифрованные API-ключи |
+
+Модели в обеих системах скачиваются в `.cache` домашнего каталога.
+
 ## Удаление
 
 ```bash
 sudo apt remove voice2text
 ```
 
-Конфиг в `~/.config/voice2text/` сохраняется.
+Конфиг в `~/.config/voice2text/` сохраняется. В Windows закройте приложение и удалите
+каталог `Voice2Text`; настройки останутся в `%APPDATA%\Voice2Text`.
 
-## После обновления системы
+## После обновления системы (Linux)
 
 venv привязан к версии системного Python. Если она сменилась (например, при обновлении
 Ubuntu), `voice2text` не запустится и покажет уведомление — пересоберите окружение:
@@ -342,9 +374,11 @@ voice2text/
   __main__.py       # Точка входа
   app.py            # UI, системный трей, горячие клавиши, настройки
   config.py         # Загрузка/сохранение конфига, логирование
-  desktop.py        # Буфер обмена, выделение, эмуляция клавиш (X11/Wayland)
-  hotkeys.py        # Глобальные горячие клавиши через KDE KGlobalAccel (Wayland)
+  desktop.py        # Буфер обмена, выделение, эмуляция клавиш (X11/Wayland/Windows)
+  hotkeys.py        # Глобальные горячие клавиши (KDE KGlobalAccel, Windows)
   recorder.py       # Запись аудио через parecord (PulseAudio/PipeWire)
+  win_recorder.py   # Запись аудио в Windows (WASAPI)
+  winapi.py         # Всё, что зависит от Windows: клавиши, микрофоны, хранение ключей
   transcriber.py    # Транскрипция (whisper/gigaam/parakeet/gemini/google_stt/deepgram)
   deepgram_stream.py # Потоковое распознавание Deepgram (WebSocket)
   updater.py        # Проверка, скачивание и установка обновлений из GitHub Releases
@@ -352,7 +386,9 @@ voice2text/
   overlay.py        # Визуальный оверлей и индикатор уровня голоса
   assets/           # SVG-иконка приложения
 packaging/          # Шаблоны .deb-пакета (control, postinst, prerm, launcher)
+packaging/windows/  # Точка входа и иконка Windows-сборки
 scripts/build_deb.sh # Сборка .deb из исходников
+scripts/build_windows.py # Сборка Windows-версии из исходников
 .github/workflows/release.yml # Публикация релизов по тегу v*
 tests/              # Тесты (python3 -m unittest discover -s tests)
 deb/                # Исторические сборки .deb-пакета
