@@ -2,13 +2,17 @@
 
 Основное хранилище — KDE Wallet (kwalletd6/kwalletd5) через D-Bus. Если
 KWallet в системе недоступен (например, сессия GNOME), используется Secret
-Service через ``secret-tool``. Секреты никогда не пишутся в config.json и не
-читаются из переменных окружения.
+Service через ``secret-tool``. В Windows каждый секрет лежит в отдельном файле,
+зашифрованном DPAPI. Секреты никогда не пишутся в config.json и не читаются из
+переменных окружения.
 """
 
 import logging
+import os
 import shutil
 import subprocess
+
+from voice2text.winapi import IS_WINDOWS, app_data_dir, protect, unprotect
 
 log = logging.getLogger(__name__)
 
@@ -134,8 +138,44 @@ def _secret_tool_delete(name):
     )
 
 
+def _dpapi_path(name):
+    return os.path.join(app_data_dir(), "secrets", f"{name}.bin")
+
+
+def _dpapi_lookup(name):
+    try:
+        with open(_dpapi_path(name), "rb") as f:
+            return unprotect(f.read()).decode("utf-8")
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeDecodeError) as e:
+        log.warning("Не удалось расшифровать секрет %s: %s", name, e)
+        return ""
+
+
+def _dpapi_store(name, value):
+    path = _dpapi_path(name)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(protect(value.encode("utf-8")))
+    except OSError as e:
+        raise SecretStoreError(f"не удалось сохранить секрет: {e}") from e
+
+
+def _dpapi_delete(name):
+    try:
+        os.unlink(_dpapi_path(name))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise SecretStoreError(f"не удалось удалить секрет: {e}") from e
+
+
 def get_secret(name):
     """Возвращает секрет или пустую строку, если он не задан."""
+    if IS_WINDOWS:
+        return _dpapi_lookup(name)
     try:
         bus, service, path, handle = _open_kwallet()
         reply = _call(bus, service, path, "readPassword", handle, FOLDER, name, APP_ID)
@@ -155,6 +195,9 @@ def has_secret(name):
 
 def set_secret(name, value):
     """Сохраняет секрет в KWallet, при его отсутствии — в Secret Service."""
+    if IS_WINDOWS:
+        _dpapi_store(name, value)
+        return
     try:
         bus, service, path, handle = _open_kwallet()
         _call(bus, service, path, "writePassword", handle, FOLDER, name, value, APP_ID)
@@ -168,6 +211,9 @@ def set_secret(name, value):
 
 def delete_secret(name):
     """Удаляет секрет из всех поддерживаемых хранилищ."""
+    if IS_WINDOWS:
+        _dpapi_delete(name)
+        return
     removed = False
     try:
         bus, service, path, handle = _open_kwallet()

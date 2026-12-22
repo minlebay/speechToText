@@ -1,4 +1,4 @@
-"""Буфер обмена, выделение и эмуляция клавиш — отдельно для X11 и Wayland.
+"""Буфер обмена, выделение и эмуляция клавиш — отдельно для X11, Wayland и Windows.
 
 Под Wayland xclip/xdotool работают только с XWayland-окнами, а само
 приложение (X11-клиент через XWayland) не может молча поставить буфер
@@ -14,6 +14,9 @@ import time
 
 from PyQt5.QtWidgets import QApplication
 
+from voice2text import winapi
+from voice2text.winapi import IS_WINDOWS
+
 log = logging.getLogger(__name__)
 
 
@@ -25,6 +28,8 @@ def get_selected_text():
     """Читает текущее PRIMARY-выделение (обновляется автоматически при
     выделении текста мышью/клавиатурой, без имитации Ctrl+C — синтетический
     Ctrl+C небезопасен, например в терминале это SIGINT, а не копирование)."""
+    if IS_WINDOWS:
+        return winapi.get_selected_text()
     if is_wayland():
         cmd = ["wl-paste", "--primary", "--no-newline"]
     else:
@@ -53,7 +58,7 @@ def set_clipboard(text):
 
 class KeySender:
     """Нажатия клавиш в активном окне: xdotool под X11, виртуальная
-    клавиатура uinput под Wayland. Сочетания — в нотации xdotool
+    клавиатура uinput под Wayland, SendInput в Windows. Сочетания — в нотации xdotool
     ("ctrl+v", "Right", "Return")."""
 
     KEY_DELAY = 0.012  # как задержка по умолчанию у xdotool
@@ -93,6 +98,9 @@ class KeySender:
             log.error(self.error)
 
     def send(self, combo):
+        if IS_WINDOWS:
+            winapi.send_keys(combo)
+            return
         if self._uinput is None:
             subprocess.run(["xdotool", "key", "--clearmodifiers", combo])
             return

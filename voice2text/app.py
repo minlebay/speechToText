@@ -7,8 +7,8 @@ import sys
 import threading
 import time
 
-from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QIcon, QPalette
+from PyQt5.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtGui import QDesktopServices, QIcon, QPalette
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -53,7 +53,7 @@ from voice2text.config import (
     setup_logging,
 )
 from voice2text.desktop import KeySender, get_selected_text, is_wayland, set_clipboard
-from voice2text.hotkeys import KGlobalAccelHotkeys, hotkey_to_qt
+from voice2text.hotkeys import KGlobalAccelHotkeys, WindowsHotkeys, hotkey_to_qt
 from voice2text.icons import make_tray_icon
 from voice2text.models import (
     LOCAL_ENGINES,
@@ -76,9 +76,10 @@ from voice2text.secrets import (
     has_secret,
     set_secret,
 )
+from voice2text.winapi import IS_WINDOWS, is_microphone_muted, list_microphones, prepare_process
 
 log = logging.getLogger(__name__)
-from voice2text.recorder import SAMPLE_RATE, Recorder
+from voice2text.recorder import SAMPLE_RATE, create_recorder
 from voice2text.updater import (
     check_for_update,
     download_update,
@@ -99,6 +100,13 @@ def _format_size(size):
     if size < 1024 * 1024:
         return f"{size / 1024:.0f} КБ"
     return f"{size / (1024 * 1024):.1f} МБ"
+
+
+def _list_audio_sources():
+    """Микрофоны: [(описание, имя для настройки audio_device)]."""
+    if IS_WINDOWS:
+        return [(name, name) for name in list_microphones()]
+    return _list_pulse_sources()
 
 
 def _list_pulse_sources():
@@ -150,6 +158,8 @@ from voice2text.transcriber import (
 
 
 def _is_source_muted(source_name=None):
+    if IS_WINDOWS:
+        return is_microphone_muted(source_name)
     target = source_name or "@DEFAULT_SOURCE@"
     try:
         r = subprocess.run(
@@ -183,7 +193,7 @@ _OVERLAY_THEMES = [
 _OVERLAY_SHAPES = [
     ("circle", "Круг"),
     ("capsule", "Капсула"),
-    ("capsule_glass", "Капсула (стекло KWin)"),
+    ("capsule_glass", "Капсула (полупрозрачная)" if IS_WINDOWS else "Капсула (стекло KWin)"),
 ]
 
 _TRAY_MONO_VARIANTS = [
@@ -282,7 +292,7 @@ class DeviceMonitor(QObject):
 
     @staticmethod
     def _input_device_names():
-        return {name for _, name in _list_pulse_sources()}
+        return {name for _, name in _list_audio_sources()}
 
     def _run(self):
         prev = self._input_device_names()
@@ -411,7 +421,9 @@ class SettingsDialog(QDialog):
         self.output_combo.setCurrentText(config["output_mode"])
         control_form.addRow("Режим вывода:", self.output_combo)
 
-        self.hide_notifications_checkbox = QCheckBox("Не показывать уведомления KDE")
+        self.hide_notifications_checkbox = QCheckBox(
+            "Не показывать уведомления Windows" if IS_WINDOWS else "Не показывать уведомления KDE"
+        )
         self.hide_notifications_checkbox.setToolTip(
             "Скрывает всплывающие уведомления о начале записи и готовом тексте.\n"
             "Предупреждения и ошибки всё равно показываются."
@@ -421,7 +433,7 @@ class SettingsDialog(QDialog):
 
         self.device_combo = QComboBox()
         self.device_combo.addItem("По умолчанию (системное)", None)
-        for desc, name in _list_pulse_sources():
+        for desc, name in _list_audio_sources():
             self.device_combo.addItem(desc, name)
         current_device = config.get("audio_device")
         if current_device:
@@ -711,9 +723,14 @@ class SettingsDialog(QDialog):
         group = QGroupBox("API-ключи")
         layout = QVBoxLayout(group)
 
+        storage = (
+            "Ключи хранятся в профиле Windows, зашифрованные для вашей учётной записи, "
+            if IS_WINDOWS
+            else "Ключи хранятся в KDE Wallet (или Secret Service, если KWallet недоступен) "
+        )
         note = QLabel(
-            "Ключи хранятся в KDE Wallet (или Secret Service, если KWallet недоступен) "
-            "и никогда не записываются в config.json или переменные окружения. "
+            storage
+            + "и никогда не записываются в config.json или переменные окружения. "
             "Сохранённые значения не показываются: пустое поле означает «оставить как было»."
         )
         note.setWordWrap(True)
@@ -1025,7 +1042,7 @@ class App:
         self.config = load_config()
         self.state = "idle"
         log.info("Инициализация приложения, конфиг: %s", self.config)
-        self.recorder = Recorder(device=self.config.get("audio_device"))
+        self.recorder = create_recorder(device=self.config.get("audio_device"))
         self.signals = SignalBridge()
         self._mic_muted = False
         self._code_mode = False
@@ -1034,6 +1051,10 @@ class App:
         self.device_monitor = DeviceMonitor(device=self.config.get("audio_device"))
         self.keys = KeySender()
         self._kglobalaccel = None
+        self._windows_hotkeys = None
+        if IS_WINDOWS:
+            self._windows_hotkeys = WindowsHotkeys()
+            self._windows_hotkeys.activated.connect(self._on_global_shortcut)
         if is_wayland():
             if KGlobalAccelHotkeys.is_available():
                 self._kglobalaccel = KGlobalAccelHotkeys()
@@ -1169,7 +1190,9 @@ class App:
         self.tray.setToolTip(self.tray.toolTip().split(" (микрофон")[0] + tooltip_suffix)
 
     def _validate_hotkey(self, hotkey, default, config_key):
-        if self._kglobalaccel is not None:
+        if self._windows_hotkeys is not None:
+            error = None if WindowsHotkeys.is_valid(hotkey) else "не разбирается как сочетание Windows"
+        elif self._kglobalaccel is not None:
             error = None if hotkey_to_qt(hotkey) is not None else "не разбирается как сочетание Qt"
         else:
             from pynput.keyboard import GlobalHotKeys
@@ -1198,6 +1221,17 @@ class App:
             self.config.get("code_hotkey", "<ctrl>+<alt>+c"), "<ctrl>+<alt>+c", "code_hotkey"
         )
         log.info("Регистрация горячих клавиш: %s (запись), %s (код)", hotkey, code_hotkey)
+        if self._windows_hotkeys is not None:
+            hotkeys = {"toggle_recording": hotkey, "toggle_code_recording": code_hotkey}
+            for action in self._windows_hotkeys.register(hotkeys):
+                log.error("Windows не приняла сочетание %s для %s", hotkeys[action], action)
+                self.tray.showMessage(
+                    "Voice2Text",
+                    f"Сочетание \"{hotkeys[action]}\" занято другой программой — выберите другое в настройках",
+                    QSystemTrayIcon.Warning,
+                    5000,
+                )
+            return
         if self._kglobalaccel is not None:
             for action, key, label in (
                 ("toggle_recording", hotkey, "Начать/остановить запись"),
@@ -1223,7 +1257,9 @@ class App:
         self._hotkey_listener.start()
 
     def _stop_hotkey_listener(self):
-        if self._kglobalaccel is not None:
+        if self._windows_hotkeys is not None:
+            self._windows_hotkeys.release()
+        elif self._kglobalaccel is not None:
             self._kglobalaccel.release()
         elif hasattr(self, "_hotkey_listener"):
             self._hotkey_listener.stop()
@@ -1575,7 +1611,7 @@ class App:
             return
         self._update_state = "available"
         self._set_update_info(
-            f"Доступно обновление {release.version} — установить",
+            f"Доступно обновление {release.version} — " + ("открыть страницу" if IS_WINDOWS else "установить"),
             enabled=True,
         )
 
@@ -1633,7 +1669,7 @@ class App:
         self._notify_update_info(
             "Voice2Text",
             f"Доступно обновление {release.version}. "
-            "Правый клик по значку → установить.",
+            "Правый клик по значку → " + ("открыть страницу загрузки." if IS_WINDOWS else "установить."),
             6000,
         )
 
@@ -1664,6 +1700,10 @@ class App:
         if self._update_state != "available" or self._available_release is None:
             return
         release = self._available_release
+        if IS_WINDOWS:
+            # Сборку для Windows ставят вручную: распаковкой архива.
+            QDesktopServices.openUrl(QUrl(release.html_url))
+            return
         if not release.asset_url:
             self._show_update_error(f"В релизе {release.version} нет .deb-пакета")
             return
@@ -1867,11 +1907,17 @@ class App:
 
 
 def main():
-    import ctypes
-    try:
-        ctypes.CDLL("libc.so.6").prctl(15, b"voice2text", 0, 0, 0)
-    except Exception:
-        pass
+    if IS_WINDOWS:
+        if not prepare_process():
+            return 0
+        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
+        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
+    else:
+        import ctypes
+        try:
+            ctypes.CDLL("libc.so.6").prctl(15, b"voice2text", 0, 0, 0)
+        except Exception:
+            pass
 
     setup_logging()
     log.info("Запуск Voice2Text")

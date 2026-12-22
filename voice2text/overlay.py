@@ -9,6 +9,8 @@ from PyQt5.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
 from PyQt5.QtGui import QBrush, QColor, QCursor, QFont, QPainter, QPainterPath, QPen, QRadialGradient, QRegion
 from PyQt5.QtWidgets import QApplication, QGraphicsDropShadowEffect, QLabel, QVBoxLayout, QWidget
 
+from voice2text.winapi import IS_WINDOWS
+
 log = logging.getLogger(__name__)
 
 _KWIN_OVERLAY_PLUGIN = "voice2text-overlay"
@@ -79,7 +81,7 @@ def _kwin_active_output_name():
 def target_screen():
     """Экран, на котором показывать оверлей: текущий монитор KWin, иначе
     тот, где курсор, иначе основной."""
-    name = _kwin_active_output_name()
+    name = None if IS_WINDOWS else _kwin_active_output_name()
     if name:
         for screen in QApplication.screens():
             if screen.name() == name:
@@ -846,8 +848,10 @@ class OverlayWindow(QWidget):
         self._window_class_cleared = False
         self._apply_label_style()
         self._arrange()
-        self._kwin_script = _install_kwin_overlay_script(os.getpid())
-        self._connect_desktop_signal()
+        self._kwin_script = None
+        if not IS_WINDOWS:
+            self._kwin_script = _install_kwin_overlay_script(os.getpid())
+            self._connect_desktop_signal()
         if self._kwin_script is not None:
             app = QApplication.instance()
             if app is not None:

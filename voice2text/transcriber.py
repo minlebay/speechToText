@@ -9,6 +9,7 @@ import wave
 
 from voice2text.deepgram_stream import language_hints
 from voice2text.recorder import SAMPLE_RATE
+from voice2text.winapi import IS_WINDOWS
 
 log = logging.getLogger(__name__)
 
@@ -112,12 +113,37 @@ def gigaam_available():
     return all(importlib.util.find_spec(m) is not None for m in ("gigaam", "torch"))
 
 
+def _load_audio_without_ffmpeg(audio_path, sample_rate=16000):
+    """Замена gigaam.preprocess.load_audio: та запускает ffmpeg, которого в
+    Windows обычно нет, а нам нужно читать только собственные WAV."""
+    import soundfile as sf
+    import torch
+    import torchaudio
+
+    samples, rate = sf.read(audio_path, dtype="float32", always_2d=True)
+    audio = torch.from_numpy(samples.mean(axis=1))
+    return torchaudio.functional.resample(audio, rate, sample_rate) if rate != sample_rate else audio
+
+
+def _patch_gigaam_load_audio():
+    import gigaam.model
+    import gigaam.preprocess
+    import gigaam.utils
+    import gigaam.vad_utils
+
+    for module in (gigaam, gigaam.model, gigaam.preprocess, gigaam.utils, gigaam.vad_utils):
+        module.load_audio = _load_audio_without_ffmpeg
+
+
 def _get_gigaam_model(model_name):
     global _gigaam_model, _gigaam_model_name
     with _gigaam_lock:
         if _gigaam_model is None or _gigaam_model_name != model_name:
             _unload_gigaam_locked()
             import gigaam
+
+            if IS_WINDOWS:
+                _patch_gigaam_load_audio()
 
             log.info("Загрузка модели GigaAM '%s' (первый раз — скачивание)...", model_name)
             # fp16 на CPU медленнее и не даёт выигрыша — держим веса в fp32.

@@ -9,10 +9,14 @@ from voice2text.secrets import (
     GOOGLE_SERVICE_ACCOUNT,
     get_secret,
 )
+from voice2text.winapi import IS_WINDOWS, app_data_dir
 
 log = logging.getLogger(__name__)
 
-CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "voice2text")
+if IS_WINDOWS:
+    CONFIG_DIR = app_data_dir()
+else:
+    CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "voice2text")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 LOG_FILE = os.path.join(CONFIG_DIR, "voice2text.log")
 

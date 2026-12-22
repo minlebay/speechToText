@@ -1,12 +1,14 @@
 PyQt5>=5.15
 pynput>=1.7
-sounddevice>=0.4
+sounddevice>=0.4.7
 numpy>=1.24
 google-genai>=1.0
 faster-whisper>=1.2.1
 # Parakeet (ONNX). Версия зафиксирована вместе с ревизией модели в models.py.
 onnx-asr[cpu]==0.13.*
 google-cloud-speech>=2.0
-python-xlib>=0.33
-evdev>=1.6
+python-xlib>=0.33; sys_platform == "linux"
+evdev>=1.6; sys_platform == "linux"
 websockets>=12.0
+pycaw>=20240210; sys_platform == "win32"
+comtypes>=1.4; sys_platform == "win32"

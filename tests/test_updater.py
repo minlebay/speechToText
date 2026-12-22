@@ -97,6 +97,7 @@ class CheckUpdateTests(unittest.TestCase):
             ],
         }
 
+    @patch("voice2text.updater.IS_WINDOWS", False)
     @patch("voice2text.updater.urllib.request.urlopen")
     def test_returns_available_release(self, urlopen):
         urlopen.return_value = FakeResponse(

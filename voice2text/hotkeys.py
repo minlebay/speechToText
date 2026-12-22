@@ -12,6 +12,8 @@ from PyQt5.QtCore import QMetaType, QObject, Qt, pyqtSignal, pyqtSlot
 from PyQt5.QtDBus import QDBusArgument, QDBusConnection, QDBusInterface, QDBusMessage
 from PyQt5.QtGui import QKeySequence
 
+from voice2text.winapi import HotkeyThread, parse_hotkey
+
 log = logging.getLogger(__name__)
 
 _SERVICE = "org.kde.kglobalaccel"
@@ -130,3 +132,29 @@ class KGlobalAccelHotkeys(QObject):
     def _on_pressed(self, component, action, _timestamp):
         if component == self.COMPONENT:
             self.activated.emit(action)
+
+
+class WindowsHotkeys(QObject):
+    """Глобальные сочетания Windows (RegisterHotKey)."""
+
+    activated = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._thread = None
+
+    @staticmethod
+    def is_valid(hotkey):
+        return parse_hotkey(hotkey) is not None
+
+    def register(self, hotkeys):
+        """hotkeys: {действие: сочетание}. Возвращает действия, сочетания
+        которых уже заняты другой программой."""
+        self.release()
+        self._thread = HotkeyThread(hotkeys, self.activated.emit)
+        return list(self._thread.failed)
+
+    def release(self):
+        if self._thread is not None:
+            self._thread.stop()
+            self._thread = None

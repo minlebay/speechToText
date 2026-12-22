@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from voice2text import __version__
+from voice2text.winapi import IS_WINDOWS
 
 log = logging.getLogger(__name__)
 
@@ -120,6 +121,17 @@ def _select_deb_asset(assets: list, version: str) -> Optional[dict]:
     return sorted(candidates, key=score)[0]
 
 
+def _select_windows_asset(assets: list) -> Optional[dict]:
+    """Архив Windows-сборки (его собирает scripts/build_windows.py)."""
+    for asset in assets:
+        if not isinstance(asset, dict) or not asset.get("browser_download_url"):
+            continue
+        name = _asset_name(asset).lower()
+        if name.endswith(".zip") and PACKAGE_NAME in name and "windows" in name:
+            return asset
+    return None
+
+
 def _select_checksum_asset(assets: list) -> Optional[dict]:
     for asset in assets:
         if not isinstance(asset, dict):
@@ -176,7 +188,13 @@ def check_for_update(
     assets = payload.get("assets") or []
     if not isinstance(assets, list):
         assets = []
-    asset = _select_deb_asset(assets, version)
+    if IS_WINDOWS:
+        asset = _select_windows_asset(assets)
+        if asset is None:
+            # Релиз только для Linux — обновлять Windows-версию нечем.
+            return None
+    else:
+        asset = _select_deb_asset(assets, version)
     checksum_asset = _select_checksum_asset(assets)
 
     asset_name = _asset_name(asset) if asset else ""

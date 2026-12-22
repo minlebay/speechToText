@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 import wave
 
+from voice2text.winapi import IS_WINDOWS
+
 log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 48000
@@ -126,3 +128,11 @@ class Recorder:
             wf.setframerate(SAMPLE_RATE)
             wf.writeframes(raw[44:])
         return buf.getvalue()
+
+
+def create_recorder(device=None):
+    if IS_WINDOWS:
+        from voice2text.win_recorder import WindowsRecorder
+
+        return WindowsRecorder(device=device)
+    return Recorder(device=device)
