@@ -30,42 +30,37 @@ PROVIDER_LABELS = {
 }
 
 PROVIDER_DEFAULT_MODELS = {
-    "gemini": "gemini-3.8-flash",
-    "openai": "gpt-5.5",
-    "anthropic": "claude-sonnet-5-5",
+    "gemini": "gemini-helium",
+    "openai": "gpt-6.2-sol",
+    "anthropic": "claude-sonnet-5-6",
     "deepseek": "deepseek-v4-pro",
 }
 
 PROVIDER_MODELS = {
     "gemini": [
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-helium",
+        "gemini-4-hydrogen",
         "gemini-3.8-flash",
-        "gemini-3.5-flash",
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
-        "gemini-2.0-flash",
-        "gemini-2.0-flash-lite",
-        "gemini-1.5-flash",
-        "gemini-1.5-pro",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
     ],
     "openai": [
-        "gpt-5.5",
-        "gpt-5.4",
-        "gpt-5.1",
-        "gpt-5",
-        "gpt-4.1",
-        "gpt-4o",
+        "gpt-6.3-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
     ],
     "anthropic": [
-        "claude-sonnet-5-5",
-        "claude-opus-5-5",
+        "claude-sonnet-5-6",
+        "claude-opus-5-6",
         "claude-haiku-5-5",
-        "claude-fable-5-1",
+        "claude-fable-5-2",
     ],
     "deepseek": [
         "deepseek-v4-pro",
         "deepseek-flash",
-        "deepseek-chat",
-        "deepseek-reasoner",
     ],
 }
 

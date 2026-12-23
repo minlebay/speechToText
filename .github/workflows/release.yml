@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build-linux:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -27,18 +27,82 @@ jobs:
       - name: Build .deb
         run: ./scripts/build_deb.sh
 
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb
+          path: dist/voice2text_*_amd64.deb
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check version matches tag
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          app_version="$(sed -n 's/^__version__[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' voice2text/__init__.py)"
+          if [ "$tag" != "$app_version" ]; then
+            echo "Тег v$app_version не совпадает с версией приложения v$tag" >&2
+            exit 1
+          fi
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Build Windows archive
+        run: python scripts/build_windows.py
+
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-zip
+          path: dist/voice2text_*_windows_amd64.zip
+
+  release:
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux package
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-deb
+          path: dist
+
+      - name: Download Windows archive
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-zip
+          path: dist
+
+      - name: Prepare SHA256SUMS
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cd dist
+          sha256sum \
+            "voice2text_${version}_amd64.deb" \
+            "voice2text_${version}_windows_amd64.zip" > SHA256SUMS
+
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_REF_NAME}"
           version="${tag#v}"
+          files=(
+            "dist/voice2text_${version}_amd64.deb"
+            "dist/voice2text_${version}_windows_amd64.zip"
+            "dist/SHA256SUMS"
+          )
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" \
-              "dist/voice2text_${version}_amd64.deb" dist/SHA256SUMS --clobber
+            gh release upload "$tag" "${files[@]}" --clobber
           else
-            gh release create "$tag" \
-              "dist/voice2text_${version}_amd64.deb" dist/SHA256SUMS \
+            gh release create "$tag" "${files[@]}" \
               --title "Voice2Text ${version}" \
               --generate-notes
           fi

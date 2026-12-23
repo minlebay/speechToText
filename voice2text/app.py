@@ -512,16 +512,15 @@ class SettingsDialog(QDialog):
 
         self.gemini_model_combo = QComboBox()
         self.gemini_model_combo.addItems([
+            "gemini-4-carbon",
+            "gemini-4-neon",
+            "gemini-helium",
+            "gemini-4-hydrogen",
             "gemini-3.8-flash",
-            "gemini-3.5-flash",
-            "gemini-2.5-flash",
-            "gemini-2.5-pro",
-            "gemini-2.0-flash",
-            "gemini-2.0-flash-lite",
-            "gemini-1.5-flash",
-            "gemini-1.5-pro",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
         ])
-        self.gemini_model_combo.setCurrentText(config.get("gemini_model", "gemini-3.8-flash"))
+        self.gemini_model_combo.setCurrentText(config.get("gemini_model", "gemini-helium"))
         speech_form.addRow("Gemini модель:", self.gemini_model_combo)
 
         self.deepgram_model_combo = QComboBox()
@@ -1394,7 +1393,7 @@ class App:
                     backend = self.config.get("backend", "whisper")
                     stt_api_key = _backend_api_key(backend)
                     whisper_model = self.config.get("whisper_model", "base")
-                    gemini_model = self.config.get("gemini_model", "gemini-3.8-flash")
+                    gemini_model = self.config.get("gemini_model", "gemini-helium")
                     deepgram_model = self.config.get("deepgram_model", "flux-general-multi")
                     deepgram_language_mode = "auto"
                     google_credentials = self._google_credentials
@@ -1426,7 +1425,7 @@ class App:
                 backend = self.config.get("backend", "whisper")
                 api_key = _backend_api_key(backend)
                 whisper_model = self.config.get("whisper_model", "base")
-                gemini_model = self.config.get("gemini_model", "gemini-3.8-flash")
+                gemini_model = self.config.get("gemini_model", "gemini-helium")
                 deepgram_model = self.config.get("deepgram_model", "flux-general-multi")
                 deepgram_language_mode = self.config.get("deepgram_language_mode", "auto")
                 sanitize_fillers = backend == "gemini" and self.config.get("sanitize_fillers", False)
@@ -1531,7 +1530,7 @@ class App:
         backend = self.config.get("backend", "whisper")
         api_key = _backend_api_key(backend)
         whisper_model = self.config.get("whisper_model", "base")
-        gemini_model = self.config.get("gemini_model", "gemini-3.8-flash")
+        gemini_model = self.config.get("gemini_model", "gemini-helium")
         deepgram_model = self.config.get("deepgram_model", "flux-general-multi")
         deepgram_language_mode = self.config.get("deepgram_language_mode", "auto")
         google_credentials = get_google_service_account() if backend == "google_stt" else None

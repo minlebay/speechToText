@@ -24,13 +24,13 @@ DEFAULTS = {
     "hotkey": "<ctrl>+<shift>+h",
     "code_hotkey": "<ctrl>+<alt>+c",
     "code_provider": "gemini",
-    "code_model": "gemini-3.8-flash",
+    "code_model": "gemini-helium",
     "output_mode": "paste",
     "language": "ru",
     "backend": "whisper",
     "whisper_model": "base",
     "gigaam_model": "v4_rnnt",
-    "gemini_model": "gemini-3.8-flash",
+    "gemini_model": "gemini-helium",
     "deepgram_model": "flux-general-multi",
     # Код языка (ru, en, sr, de, …) или auto — автоопределение.
     # Допустимые значения зависят от выбранной модели Deepgram.

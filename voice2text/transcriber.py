@@ -554,7 +554,7 @@ def transcribe_gigaam(audio_wav, model_name="v4_rnnt", cancel=None):
         raise RuntimeError(f"Ошибка транскрипции: {e}") from e
 
 
-def transcribe_gemini(audio_wav, api_key, language="ru", model="gemini-3.8-flash", sanitize_fillers=False):
+def transcribe_gemini(audio_wav, api_key, language="ru", model="gemini-helium", sanitize_fillers=False):
     try:
         from google import genai
         from google.genai import types
@@ -729,7 +729,7 @@ def transcribe_deepgram(audio_wav, api_key, language="ru", model="nova-3", langu
 
 
 def transcribe(audio_wav, language="ru", backend="whisper", api_key="", whisper_model="base",
-               gemini_model="gemini-3.8-flash", sanitize_fillers=False, deepgram_model="flux-general-multi",
+               gemini_model="gemini-helium", sanitize_fillers=False, deepgram_model="flux-general-multi",
                deepgram_language_mode="auto", google_credentials=None, gigaam_model="v4_rnnt",
                cancel=None):
     if cancel is not None and cancel.is_set():
