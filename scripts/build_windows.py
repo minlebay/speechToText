@@ -56,6 +56,33 @@ def install_dependencies():
     return python
 
 
+OLD_VC_RUNTIME_PATTERNS = ("msvcp140*.dll", "vcruntime140*.dll", "concrt140*.dll")
+
+
+def remove_old_qt_runtime(qt_bin):
+    if not qt_bin.is_dir():
+        return
+    for pattern in OLD_VC_RUNTIME_PATTERNS:
+        for path in qt_bin.glob(pattern):
+            path.unlink()
+
+
+def prune_pyqt_runtime(python):
+    """Убирает старые DLL VC++ из PyQt5 до анализа PyInstaller: иначе
+    PyInstaller импортирует PyQt5 первым, и эти DLL роняют импорт
+    onnxruntime и torch во время поиска зависимостей."""
+    code = (
+        "import importlib.util, pathlib\n"
+        "spec = importlib.util.find_spec('PyQt5')\n"
+        "if spec and spec.origin:\n"
+        "    qt_bin = pathlib.Path(spec.origin).parent / 'Qt5' / 'bin'\n"
+        "    for pattern in ('msvcp140*.dll', 'vcruntime140*.dll', 'concrt140*.dll'):\n"
+        "        for path in qt_bin.glob(pattern):\n"
+        "            path.unlink()\n"
+    )
+    subprocess.run([str(python), "-c", code], check=True)
+
+
 def run_pyinstaller(python):
     args = [
         str(python), "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
@@ -91,10 +118,7 @@ def remove_old_runtime():
     internal = DIST / "Voice2Text" / "_internal"
     if not (internal / "MSVCP140.dll").exists():
         sys.exit("В сборку не попал MSVCP140.dll — установите пакет msvc-runtime")
-    qt_bin = internal / "PyQt5" / "Qt5" / "bin"
-    for pattern in ("msvcp140*.dll", "vcruntime140*.dll", "concrt140*.dll"):
-        for path in qt_bin.glob(pattern):
-            path.unlink()
+    remove_old_qt_runtime(internal / "PyQt5" / "Qt5" / "bin")
 
 
 def make_archive():
@@ -123,7 +147,9 @@ def main():
     options = parser.parse_args()
     if sys.platform != "win32":
         sys.exit("Windows-версию нужно собирать в Windows")
-    run_pyinstaller(sys.executable if options.no_venv else install_dependencies())
+    python = sys.executable if options.no_venv else install_dependencies()
+    prune_pyqt_runtime(python)
+    run_pyinstaller(python)
     remove_old_runtime()
     if not options.no_archive:
         make_archive()
