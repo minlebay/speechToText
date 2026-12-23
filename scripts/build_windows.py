@@ -10,6 +10,7 @@
 """
 import argparse
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -110,6 +111,12 @@ def make_archive():
 
 
 def main():
+    # В консоли Windows кодировка по умолчанию может не поддерживать кириллицу.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    os.environ.setdefault("PYTHONUTF8", "1")
+
     parser = argparse.ArgumentParser(description="Сборка Voice2Text для Windows")
     parser.add_argument("--no-venv", action="store_true", help="собирать текущим Python")
     parser.add_argument("--no-archive", action="store_true", help="не делать zip")
